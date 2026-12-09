@@ -114,6 +114,7 @@ How it works: `tools/mwr/discover.py` finds the program's functions, `tools/reco
 ## Credits
 
 - Made by Stef-ZT with [Claude Code](https://claude.com/claude-code) (Anthropic).
+- Thanks to SgtMetz's [fnv-web-recomp](https://github.com/SgtMetz/fnv-web-recomp) and Bugel's [fnvOunce](https://github.com/Bugel/fnvOunce).
 - [ounce-devkit](https://pkg.ouncebrew.org): kaiHEN, libounce and OunceVK, on top of devkitPro and libnx.
 - [vkd3d](https://gitlab.winehq.org/wine/vkd3d) for Direct3D shaders (patched in `third_party/vkd3d-1.19-tdu.patch`),
   [TLSF](https://github.com/mattconte/tlsf) for memory, and FFmpeg, libvorbis and mpg123 for videos, music and
