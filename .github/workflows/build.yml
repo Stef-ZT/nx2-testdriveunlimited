@@ -1,0 +1,31 @@
+# Builds tdu.nro from the exe you uploaded into the exe folder. Starts by itself when the exe is uploaded;
+# can also be started by hand: Actions > Build tdu.nro > Run workflow.
+name: Build tdu.nro
+on:
+  push:
+    paths: ['exe/**']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for the exe
+        id: exe
+        run: |
+          if ls exe/*.[eE][xX][eE] >/dev/null 2>&1; then echo "found=1" >> "$GITHUB_OUTPUT"
+          else echo "::warning::No exe in the exe folder yet. Upload your TestDriveUnlimited.exe there (Add file > Upload files)."; fi
+      - name: Prepare the build tools
+        if: steps.exe.outputs.found == '1'
+        run: docker build -t nx2-tdu-builder .
+      - name: Build tdu.nro (about an hour)
+        if: steps.exe.outputs.found == '1'
+        run: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" nx2-tdu-builder sh /work/tools/build_nro.sh
+      - name: Upload tdu.nro
+        if: steps.exe.outputs.found == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdu-nro
+          path: output/tdu.nro
+          retention-days: 30

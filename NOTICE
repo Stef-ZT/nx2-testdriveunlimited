@@ -1,0 +1,15 @@
+Copyright (c) 2026 SgtMetz and contributors (recompiler and platform layer this project builds on)
+Copyright (c) 2026 Stef-ZT (Test Drive Unlimited and Switch 2 parts)
+
+Scope of the GPL-3.0 licence in LICENSE
+
+This licence covers only the original work of this project's contributors: the recompiler, the platform layer,
+the Vulkan renderer, the Switch 2 host, the tools and the documentation. Parts that came from the MIT-licensed
+recompiler keep that notice too (LICENSE-recompiler-MIT).
+
+It grants no rights in Test Drive Unlimited, its program (TestDriveUnlimited.exe), its data files, or anything
+generated from them (for example the translated sources in out/ and a built tdu.nro). Those belong to their
+owners, and none of the game's files are in this repository.
+
+Third-party code keeps its own licence: TLSF (third_party/tlsf, BSD), vkd3d (downloaded at build time and patched
+with third_party/vkd3d-1.19-tdu.patch, LGPL-2.1).
