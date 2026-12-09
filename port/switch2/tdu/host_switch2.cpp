@@ -7,7 +7,6 @@
 // - the pad (handheld or the first controller) as an XInput controller, which the PC game supports natively;
 // - exit through the system (ISelfController::Exit), so every thread ends with the process.
 // No sockets, no clock changes, no extra memory mappings. A CPU fault ends only this process (kaiHEN).
-#include <cmath>
 #include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
@@ -557,51 +556,43 @@ uint32_t pad_buttons(PadState& p, u64 k, uint32_t* left, uint32_t* right)
 uint64_t g_pointer_ns;
 void pointer_used() { g_pointer_ns = armTicksToNs(armGetSystemTick()); }
 bool pointer_active() { return g_pointer_ns && armTicksToNs(armGetSystemTick()) - g_pointer_ns < 1000000000ull; }
-// Two fingers = the mouse wheel (the PC map zooms with it): spreading them zooms in, pinching zooms out, one wheel step
-// (120) per 40 px. A single touch presses the button only after 60 ms (or at once on a quick tap's release), so the
-// first finger of a pinch does not click.
 void poll_touch()
 {
-    static bool pressed = false, pinch = false, release_next = false;
-    static uint64_t touch_ns = 0;
-    static float pinch_ref = 0;
-    if (release_next) { pal_input_mouse(0, 0, 0, 0, false); release_next = false; }
+    static bool was_down = false;
     HidTouchScreenState st = {0};
-    int n = hidGetTouchScreenStates(&st, 1) ? (int)st.count : 0;
-    uint64_t now = armTicksToNs(armGetSystemTick());
-    if (n >= 2)
+    bool down = false;
+    if (hidGetTouchScreenStates(&st, 1) && st.count > 0)
     {
-        float x0 = st.touches[0].x, y0 = st.touches[0].y, x1 = st.touches[1].x, y1 = st.touches[1].y;
-        float dist = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
-        if (pressed) { pal_input_mouse(0, 0, 0, 0, false); pressed = false; }
-        pal_input_cursor_set((x0 + x1) / 2560.f, (y0 + y1) / 1440.f);                // the midpoint (panel 1280x720)
-        if (!pinch) { pinch = true; pinch_ref = dist; }
-        while (dist - pinch_ref >= 40) { pal_input_mouse(0, 0, 120, -1, false); pinch_ref += 40; }
-        while (pinch_ref - dist >= 40) { pal_input_mouse(0, 0, -120, -1, false); pinch_ref -= 40; }
+        down = true;
+        pal_input_cursor_set(st.touches[0].x / 1280.f, st.touches[0].y / 720.f);    // touch panel: 1280x720
         pointer_used();
     }
-    else if (n == 1)
-    {
-        if (!pinch)                                                                    // after a pinch: wait for all up
-        {
-            pal_input_cursor_set(st.touches[0].x / 1280.f, st.touches[0].y / 720.f);    // touch panel: 1280x720
-            if (!touch_ns) touch_ns = now;
-            if (!pressed && now - touch_ns >= 60000000ull) { pal_input_mouse(0, 0, 0, 0, true); pressed = true; }
-        }
-        pointer_used();
-    }
-    else
-    {
-        if (pressed) pal_input_mouse(0, 0, 0, 0, false);
-        else if (touch_ns && !pinch) { pal_input_mouse(0, 0, 0, 0, true); release_next = true; }   // quick tap
-        pressed = pinch = false;
-        touch_ns = 0;
-    }
+    if (down != was_down) pal_input_mouse(0, 0, 0, 0, down);
+    was_down = down;
 }
 // d-pad: the pointer to a corner, unless the screen was just touched (its hover holds the menu highlight)
 void park_pointer(uint32_t b)
 {
     if ((b & 0xF) && !pointer_active()) pal_input_cursor_set(1.f, 1.f);
+}
+
+// The map zooms with the mouse wheel on the PC: there ZR / ZL are the wheel (zoom in / out, a step every 120 ms while
+// held). - opens the map; -, B, + or A leave it. ZL / ZR still reach the game too, so gas and brake always work.
+u64 map_zoom(u64 k)
+{
+    static u64 last;
+    static bool on_map;
+    static uint64_t next_ns;
+    u64 pressed = k & ~last;
+    last = k;
+    if (pressed & HidNpadButton_Minus) on_map = !on_map;
+    else if (pressed & (HidNpadButton_B | HidNpadButton_Plus | HidNpadButton_A)) on_map = false;
+    if (!on_map) return k;
+    int dir = (k & HidNpadButton_ZR) ? 1 : (k & HidNpadButton_ZL) ? -1 : 0;
+    uint64_t now = armTicksToNs(armGetSystemTick());
+    if (!dir) next_ns = 0;
+    else if (now >= next_ns) { pal_input_mouse(0, 0, 120 * dir, -1, false); next_ns = now + 120000000ull; }
+    return k;
 }
 
 void poll_pad()
@@ -622,6 +613,7 @@ void poll_pad()
             combo[i] = now;
             if (now) k &= ~(u64)(HidNpadButton_StickL | HidNpadButton_StickR);   // the game does not see the combo
         }
+        if (player == 0) k = map_zoom(k);
         uint32_t left = 0, right = 0, b = pad_buttons(p, k, &left, &right);
         if (player == 0) park_pointer(b);
         fnv_gamepad_n(player, 1, b, left, right);

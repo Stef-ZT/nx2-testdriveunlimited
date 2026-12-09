@@ -64,14 +64,14 @@ The first start compiles shaders while you play, so it stutters at first; later 
 | A | confirm | |
 | B | back | handbrake |
 | X / Y | the game's option buttons | look back / change camera |
-| ZR / ZL | the game's option buttons | accelerate / brake |
+| ZR / ZL | the game's option buttons; on the map: zoom in / out | accelerate / brake |
 | R / L | next / previous tab (map categories, ...) | shift up / down |
 | Right stick | | look around |
 | − | | map |
 | + | | pause menu |
 | L3 / R3 | | horn / lights |
 | L3 + R3 | on-screen keyboard (profile name, plate text) | |
-| Touch screen | mouse (tap = click); pinch with two fingers to zoom the map | |
+| Touch screen | mouse (tap = click) | |
 
 To enter text, highlight the field, press L3 + R3 and type; the text is confirmed for you.
 

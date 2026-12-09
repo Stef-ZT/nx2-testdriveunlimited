@@ -386,6 +386,12 @@ void pal_input_script(const char* script)
                 fnv_gamepad_n(pad, 1, 0, 0, 0);
                 continue;
             }
+            if (step[colon + 1] == 'w')                 // "w<n>": n mouse wheel notches (120 each; negative = towards the user)
+            {
+                int n = atoi(step.c_str() + colon + 2);
+                for (int k = 0; k < (n < 0 ? -n : n); ++k) { pal_input_mouse(0, 0, n < 0 ? -120 : 120, -1, false); std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+                continue;
+            }
             if (step[colon + 1] == 'm')                 // "m<dx>/<dy>[/c]": move the mouse (in steps of 10), c = then click the left button
             {
                 int dx = 0, dy = 0; char c = 0;
