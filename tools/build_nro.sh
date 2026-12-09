@@ -28,6 +28,7 @@ python3 tools/recomp.py --exe "$EXE" --shards 64 > out/recomp.log 2>&1 || { tail
 python3 tools/gen_import_table.py --exe "$EXE"
 python3 tools/gen_com_tables.py > /dev/null
 python3 tools/gen_d3d9_caps.py > /dev/null
+echo "#define TDU_EXE_SIZE $(stat -c %s "$EXE")" > out/recomp/exe_info.h
 echo "[3/4] compiling for the Switch 2 (this takes a while)"
 make -C port/switch2/tdu -j"$JOBS" LTO_JOBS="$JOBS" > out/make.log 2>&1 || { grep -a -m20 -E "error|Error" out/make.log; exit 1; }
 echo "[4/4] done"

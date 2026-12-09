@@ -8,7 +8,7 @@ Oahu, 1080p, controller and touch support, sound, music, radio and videos. Offli
 The game's Windows program is translated to native Switch code (static recompilation). A platform layer stands in
 for Windows, Direct3D 9 (drawn with Vulkan), DirectSound and DirectInput.
 
-**Status:** 0.1.0 (beta). Tested on a Switch 2 in a long play session: free roam, races, challenges, shops, houses, the
+**Status:** 0.1.1 (beta). Tested on a Switch 2 in a long play session: free roam, races, challenges, shops, houses, the
 map, radio, saving, and *Quit*. At 1080p it runs at about 40-45 fps on the island and 60 fps in menus. Online
 play is not included.
 
@@ -28,8 +28,9 @@ installation.
   | --- | --- | --- |
   | 1.66A | 12,263,424 bytes | `1408778de813902587ad83438bce52a606f8895c5d74478762ad1c9cf92d5a96` |
 
-  This is the exe the release was built from and tested with; other exes have not been tested yet. The app compares
-  your exe's size with it at start and says so on screen if it differs.
+  This is the exe the released NRO was built from and tested with. The app compares your exe's size with it at start
+  and says so on screen if it differs. Other exes have not been tested yet; to try one, build your own NRO from it
+  (see [Building from source](#building-from-source)): that NRO then expects your exe.
 - `tdu.nro` from a [release](../../releases).
 
 ### Install
@@ -70,7 +71,7 @@ The first start compiles shaders while you play, so it stutters at first; later 
 | + | | pause menu |
 | L3 / R3 | | horn / lights |
 | L3 + R3 | on-screen keyboard (profile name, plate text) | |
-| Touch screen | mouse (tap = click) | |
+| Touch screen | mouse (tap = click); pinch with two fingers to zoom the map | |
 
 To enter text, highlight the field, press L3 + R3 and type; the text is confirmed for you.
 
@@ -100,7 +101,6 @@ In `sdmc:/switch/tdu/`: `tdu.log` (log of the last run), `tdu_settings.ini`, `vk
 
 - 40-45 fps on the island at 1080p: the GPU is the limit. `resolution=720` is close to 60 fps.
 - Short stutters when the game loads a new area, and on the first start while shaders are compiled.
-- Zooming the map in and out does not work yet (the game wants the mouse wheel).
 - Only the exe above is tested so far.
 
 ## Building from source

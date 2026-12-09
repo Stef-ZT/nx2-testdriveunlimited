@@ -7,6 +7,7 @@
 // - the pad (handheld or the first controller) as an XInput controller, which the PC game supports natively;
 // - exit through the system (ISelfController::Exit), so every thread ends with the process.
 // No sockets, no clock changes, no extra memory mappings. A CPU fault ends only this process (kaiHEN).
+#include <cmath>
 #include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
@@ -556,19 +557,46 @@ uint32_t pad_buttons(PadState& p, u64 k, uint32_t* left, uint32_t* right)
 uint64_t g_pointer_ns;
 void pointer_used() { g_pointer_ns = armTicksToNs(armGetSystemTick()); }
 bool pointer_active() { return g_pointer_ns && armTicksToNs(armGetSystemTick()) - g_pointer_ns < 1000000000ull; }
+// Two fingers = the mouse wheel (the PC map zooms with it): spreading them zooms in, pinching zooms out, one wheel step
+// (120) per 40 px. A single touch presses the button only after 60 ms (or at once on a quick tap's release), so the
+// first finger of a pinch does not click.
 void poll_touch()
 {
-    static bool was_down = false;
+    static bool pressed = false, pinch = false, release_next = false;
+    static uint64_t touch_ns = 0;
+    static float pinch_ref = 0;
+    if (release_next) { pal_input_mouse(0, 0, 0, 0, false); release_next = false; }
     HidTouchScreenState st = {0};
-    bool down = false;
-    if (hidGetTouchScreenStates(&st, 1) && st.count > 0)
+    int n = hidGetTouchScreenStates(&st, 1) ? (int)st.count : 0;
+    uint64_t now = armTicksToNs(armGetSystemTick());
+    if (n >= 2)
     {
-        down = true;
-        pal_input_cursor_set(st.touches[0].x / 1280.f, st.touches[0].y / 720.f);    // touch panel: 1280x720
+        float x0 = st.touches[0].x, y0 = st.touches[0].y, x1 = st.touches[1].x, y1 = st.touches[1].y;
+        float dist = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+        if (pressed) { pal_input_mouse(0, 0, 0, 0, false); pressed = false; }
+        pal_input_cursor_set((x0 + x1) / 2560.f, (y0 + y1) / 1440.f);                // the midpoint (panel 1280x720)
+        if (!pinch) { pinch = true; pinch_ref = dist; }
+        while (dist - pinch_ref >= 40) { pal_input_mouse(0, 0, 120, -1, false); pinch_ref += 40; }
+        while (pinch_ref - dist >= 40) { pal_input_mouse(0, 0, -120, -1, false); pinch_ref -= 40; }
         pointer_used();
     }
-    if (down != was_down) pal_input_mouse(0, 0, 0, 0, down);
-    was_down = down;
+    else if (n == 1)
+    {
+        if (!pinch)                                                                    // after a pinch: wait for all up
+        {
+            pal_input_cursor_set(st.touches[0].x / 1280.f, st.touches[0].y / 720.f);    // touch panel: 1280x720
+            if (!touch_ns) touch_ns = now;
+            if (!pressed && now - touch_ns >= 60000000ull) { pal_input_mouse(0, 0, 0, 0, true); pressed = true; }
+        }
+        pointer_used();
+    }
+    else
+    {
+        if (pressed) pal_input_mouse(0, 0, 0, 0, false);
+        else if (touch_ns && !pinch) { pal_input_mouse(0, 0, 0, 0, true); release_next = true; }   // quick tap
+        pressed = pinch = false;
+        touch_ns = 0;
+    }
 }
 // d-pad: the pointer to a corner, unless the screen was just touched (its hover holds the menu highlight)
 void park_pointer(uint32_t b)
@@ -647,7 +675,15 @@ void host_platform_place_thread(int core)
     if (R_FAILED(rc)) logl("[switch] placing a thread on core %d failed (%#x)\n", core, rc);
 }
 
-// The game files on the SD card: the exe this build was translated from (1.66A, 12,263,424 bytes) and the data folder.
+// The size of the exe this build was translated from (out/recomp/exe_info.h, written by tools/build_nro.sh;
+// without it: 1.66A, 12,263,424 bytes).
+#if __has_include("exe_info.h")
+#include "exe_info.h"
+#else
+#define TDU_EXE_SIZE 12263424
+#endif
+
+// The game files on the SD card: the exe this build was translated from and the data folder.
 void check_game_files()
 {
     std::string problems;
@@ -655,10 +691,10 @@ void check_game_files()
     char line[300];
     if (stat("sdmc:/switch/tdu/TestDriveUnlimited.exe", &st))
         problems += "TestDriveUnlimited.exe is missing.\n";
-    else if (st.st_size != 12263424)
+    else if (st.st_size != TDU_EXE_SIZE)
     {
-        snprintf(line, sizeof line, "TestDriveUnlimited.exe has %lld bytes, but this tdu.nro was built from the 1.66A exe with 12263424 bytes.\n",
-                 (long long)st.st_size);
+        snprintf(line, sizeof line, "TestDriveUnlimited.exe has %lld bytes, but this tdu.nro was built from one with %lld bytes.\n"
+                 "Use the same exe you built tdu.nro from.\n", (long long)st.st_size, (long long)TDU_EXE_SIZE);
         problems += line;
     }
     if (stat("sdmc:/switch/tdu/Euro/Bnk/Bnk1.map", &st)) problems += "Euro/Bnk/Bnk1.map is missing (copy the Euro folder).\n";

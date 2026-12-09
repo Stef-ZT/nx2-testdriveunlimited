@@ -16,7 +16,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE	:=	Test Drive Unlimited
 APP_AUTHOR	:=	Stef-ZT
-APP_VERSION	:=	0.1.0
+APP_VERSION	:=	0.1.1
 TARGET		:=	tdu
 
 REPO	:=	$(abspath $(TOPDIR)/../../..)
