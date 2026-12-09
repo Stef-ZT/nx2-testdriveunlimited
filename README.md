@@ -100,6 +100,7 @@ In `sdmc:/switch/tdu/`: `tdu.log` (log of the last run), `tdu_settings.ini`, `vk
 
 - 40-45 fps on the island at 1080p: the GPU is the limit. `resolution=720` is close to 60 fps.
 - Short stutters when the game loads a new area, and on the first start while shaders are compiled.
+- Zooming the map in and out does not work yet (the game wants the mouse wheel).
 - Only the exe above is tested so far.
 
 ## Building from source
