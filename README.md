@@ -103,6 +103,8 @@ In `sdmc:/switch/tdu/`: `tdu.log` (log of the last run), `tdu_settings.ini`, `vk
 - Short stutters when the game loads a new area, and on the first start while shaders are compiled.
 - Only the exe above is tested so far.
 
+If you have questions or find a bug, please open an issue.
+
 ## Building from source
 
 Needs Docker. Put `TestDriveUnlimited.exe` into `exe/` and run `./build.sh` (Linux, macOS, WSL) or double-click
