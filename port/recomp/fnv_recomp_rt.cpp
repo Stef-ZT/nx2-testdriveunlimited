@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <chrono>
+#include <algorithm>
+#include <vector>
 
 #include <atomic>
 
@@ -28,6 +31,8 @@ std::atomic<int64_t> g_trace_host_left{[] {
     return (int64_t)0;
 }()};
 thread_local uint32_t t_host_index;              // the host function being dispatched (generic stubs read it)
+static uint64_t g_hp_ic_miss, g_hp_lookups;      // game thread: inline-cache misses, table lookups
+thread_local bool t_is_main;                      // the game's main thread (fnv_mark_main_thread)
 
 inline uint32_t hash(uint32_t a) { a ^= a >> 15; a *= 0x2c1b3c6du; a ^= a >> 12; return a; }
 
@@ -52,6 +57,7 @@ void grow()
     fnv_fn_slots = vals;
 }
 } // namespace
+int fnv_host_prof;                                // see fnv_host_prof_report()
 // starts the import trace now for n calls (FNV_TRACE_AT_FRAME, pal_d3d9.cpp)
 void fnv_trace_imports_now(int64_t n) { g_trace_host_left.store(n); }
 
@@ -89,6 +95,7 @@ FnvFn* fnv_fn_slots;
 extern "C" void fnv_dispatch_ic(FnvCpu& s, uint32_t addr, uint64_t* ic)
 {
     if (addr - fnv_host_base() < 16u * g_host_n) return fnv_dispatch(s, addr);   // an import: as before
+    if (__builtin_expect(fnv_host_prof, 0) && t_is_main) ++g_hp_ic_miss;
     if (g_mask && addr)
     {
         uint32_t j = hash(addr) & g_mask;
@@ -114,6 +121,58 @@ uint32_t fnv_host_register(const char* name, HostFn fn)
 }
 
 uint32_t fnv_host_current() { return t_host_index; }
+// the main thread's last import call (name, guest return address): the Switch logs it when the game stops drawing
+// and never exits (TDU's menu Quit, 2026-12-19)
+std::atomic<uint32_t> g_main_last_import{~0u}, g_main_last_from{0};
+void fnv_mark_main_thread() { t_is_main = true; }
+
+// Game-thread profile of platform calls (2026-12-20, 60 fps work): with fnv_host_prof set (Switch: stats=1) every
+// call from the game thread into a host function is timed; fnv_host_prof_report() lists the costliest per frame.
+// Only the outermost call counts (a host function that calls back into game code keeps that time).
+static uint64_t g_hp_ticks[kHostFnMax], g_hp_calls[kHostFnMax];
+static int t_hp_depth_main;                      // only the main thread touches it
+static inline uint64_t hp_now()
+{
+#if defined(__SWITCH__)
+    // Horizon lets apps read the physical counter (libnx armGetSystemTick); cntvct_el0 crashed build 09 at start
+    uint64_t v; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v)); return v;
+#elif defined(__aarch64__)
+    uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v;
+#else
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+static double hp_tick_ns()
+{
+#if defined(__aarch64__)
+    uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); return 1e9 / (double)f;
+#else
+    return 1.0;
+#endif
+}
+// one line per call: "name ms/frame calls/frame"; frames = frames since the last report; resets the counters
+int fnv_host_prof_report(char* out, int size, uint64_t frames)
+{
+    if (!fnv_host_prof || !frames || size < 64) return 0;
+    double tn = hp_tick_ns();
+    uint64_t total = 0;
+    std::vector<uint32_t> idx;
+    for (uint32_t i = 0; i < g_host_n; ++i)
+        if (g_hp_ticks[i]) { total += g_hp_ticks[i]; idx.push_back(i); }
+    size_t k = idx.size() < 12 ? idx.size() : 12;
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [](uint32_t a, uint32_t b) { return g_hp_ticks[a] > g_hp_ticks[b]; });
+    int n = snprintf(out, size, "[perf] game thread in platform calls: %.2f ms/frame; inline-cache misses %.0f/frame, "
+                     "table lookups %.0f/frame; top:", total * tn / 1e6 / frames, (double)g_hp_ic_miss / frames,
+                     (double)g_hp_lookups / frames);
+    for (size_t j = 0; j < k && n < size - 80; ++j)
+        n += snprintf(out + n, size - n, " %s %.2f ms (%.0f calls)", g_host_names[idx[j]], g_hp_ticks[idx[j]] * tn / 1e6 / frames,
+                      (double)g_hp_calls[idx[j]] / frames);
+    memset(g_hp_ticks, 0, sizeof g_hp_ticks); memset(g_hp_calls, 0, sizeof g_hp_calls);
+    g_hp_ic_miss = g_hp_lookups = 0;
+    return n;
+}
+const char* pal_main_last_import_name() { uint32_t i = g_main_last_import.load(); return i < g_host_n ? g_host_names[i] : "none"; }
+uint32_t pal_main_last_import_from() { return g_main_last_from.load(); }
 
 #ifdef FNV_CALL_TRACE
 // The first thread to enter recompiled code (the game's main thread) writes its first 4M function entries to the file
@@ -146,12 +205,28 @@ const char* fnv_host_name(uint32_t addr)
 
 extern "C" void fnv_dispatch(FnvCpu& s, uint32_t addr)
 {
-    if (FnvFn f = fnv_lookup(addr))
-        return f(s);
+    // platform-layer calls first (every Direct3D/Win32 call comes here): they are never in the game's table, and the
+    // table probe for them used to run to an empty slot first (2026-12-20)
     uint32_t hb = fnv_host_base();
     if (addr - hb < 16u * g_host_n && (addr - hb) % 16u == 0)
     {
         t_host_index = (addr - hb) / 16u;
+        if (t_is_main)   // for the quit watchdog's message only: relaxed (a seq_cst store is a full barrier on ARM)
+        {
+            g_main_last_import.store(t_host_index, std::memory_order_relaxed);
+            g_main_last_from.store(M32(s.esp), std::memory_order_relaxed);
+        }
+        if (__builtin_expect(fnv_host_prof && t_is_main && !t_hp_depth_main, 0))
+        {
+            uint32_t i = t_host_index;
+            ++t_hp_depth_main;
+            uint64_t t0 = hp_now();
+            g_host[i](s);
+            g_hp_ticks[i] += hp_now() - t0;
+            ++g_hp_calls[i];
+            --t_hp_depth_main;
+            return;
+        }
         if (g_trace_host_left.load(std::memory_order_relaxed) <= 0)
             return g_host[(addr - hb) / 16u](s);
         const char* nm = g_host_names[(addr - hb) / 16u];
@@ -172,6 +247,9 @@ extern "C" void fnv_dispatch(FnvCpu& s, uint32_t addr)
         fnv_host_log(buf);
         return;
     }
+    if (__builtin_expect(fnv_host_prof, 0) && t_is_main) ++g_hp_lookups;
+    if (FnvFn f = fnv_lookup(addr))
+        return f(s);
     fnv_host_unknown(s, addr);
 }
 

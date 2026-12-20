@@ -33,6 +33,8 @@ struct D3dVkConfig
     // VkPipelineCache contents from an earlier run (may be null; stale data is ignored)
     const void* pipeline_cache_data = nullptr;
     size_t pipeline_cache_size = 0;
+    // the device has VK_EXT_graphics_pipeline_library enabled: shaders compile on workers when created, draws only link
+    bool gpl = false;
 };
 
 struct D3dVk;

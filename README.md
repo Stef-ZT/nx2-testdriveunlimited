@@ -8,9 +8,9 @@ Oahu, 1080p, controller and touch support, sound, music, radio and videos. Offli
 The game's Windows program is translated to native Switch code (static recompilation). A platform layer stands in
 for Windows, Direct3D 9 (drawn with Vulkan), DirectSound and DirectInput.
 
-**Status:** 0.1.1 (beta). Tested on a Switch 2 in a long play session: free roam, races, challenges, shops, houses, the
-map, radio, saving, and *Quit*. At 1080p it runs at about 40-45 fps on the island and 60 fps in menus. Online
-play is not included.
+**Status:** 0.2.0 (beta). Tested on a Switch 2 in long play sessions: free roam, races, challenges, shops, houses, the
+map, radio, saving, and *Quit*. Docked at 1080p it runs at 60 fps in quieter parts of the island, indoors and in menus,
+and at about 45-55 fps in the busiest parts of the island. Online play is not included.
 
 You need your own copy of the game. This project contains none of the game's data files. For the NRO to work, you are
 responsible for providing the proper `TestDriveUnlimited.exe`, the game's files and your CD key from your own
@@ -54,7 +54,7 @@ If the exe is missing or a different version, the app says so on screen at start
 ### Run
 
 Start hbmenu through kaiHEN with title takeover (hold R while starting a game), then pick **Test Drive Unlimited**.
-The first start compiles shaders while you play, so it stutters at first; later starts reuse them.
+The first start compiles shaders while you play; later starts reuse them.
 *Quit* in the game's main menu ends the app.
 
 | Input | Menus | Driving |
@@ -79,9 +79,14 @@ To enter text, highlight the field, press L3 + R3 and type; the text is confirme
 
 `sdmc:/switch/tdu/tdu_settings.ini` is created at the first start:
 
-- `resolution=1080` (default), `720` (much less GPU work, close to 60 fps), or `auto` (720 handheld, 1080 docked,
-  decided at start)
-- `stats=1` writes frame-rate and GPU reports to `tdu.log` every 600 frames (off by default)
+- `resolution=1080` (default), `720` (much less GPU work), or `auto` (720 handheld, 1080 docked, decided at start).
+  If you play handheld too, `auto` is the best choice.
+- `draw_distance=120` (default, recommended): how far away objects stay detailed and visible, in percent of the PC
+  game (100 to 400). Higher values cost frame rate (150 is still fine, 200 is clearly slower).
+- `stats=1` writes frame-rate and GPU reports to `tdu.log` every 600 frames and a performance sample file `prof.bin`
+  (off by default; for troubleshooting)
+
+A settings file from an older version gets the new lines added with their defaults.
 
 The game's own options work as on the PC. To update, replace only `tdu.nro`; your profiles and saves stay.
 
@@ -90,18 +95,13 @@ The game's own options work as on the PC. To update, replace only `tdu.nro`; you
 The game has exactly 4 stations: the folders `Euro/Radio/Radio Bot`, `Radio Classik`, `Radio Djey` and
 `Sweet Radio`. Their names must stay as they are; a fifth folder is ignored. To add your own music, put MP3 files
 into these folders: plain ASCII file names, at most 63 characters; `Title - Artist.mp3` shows title and artist.
-Up to 30 songs per station are used per start; with more, a different selection is picked each time.
+The game reads at most about 2 KB of song names per station: with short file names that is around 20 songs per
+start. With more songs, a different selection is picked at each start.
 
 ### Files the app writes
 
 In `sdmc:/switch/tdu/`: `tdu.log` (log of the last run), `tdu_settings.ini`, `vk_pipelines.bin` and `mesa_cache/`
-(shader caches), `_docs/` (profiles and saves), `_radio/` (generated station lists).
-
-## Known issues
-
-- 40-45 fps on the island at 1080p: the GPU is the limit. `resolution=720` is close to 60 fps.
-- Short stutters when the game loads a new area, and on the first start while shaders are compiled.
-- Only the exe above is tested so far.
+(shader caches), `_docs/` (profiles and saves), `_radio/` (generated station lists), and with `stats=1` `prof.bin`.
 
 If you have questions or find a bug, please open an issue.
 

@@ -912,22 +912,39 @@ void c_srand(FnvCpu& s) { t_seed = A(0); RET(0); }
 void c_rand(FnvCpu& s) { t_seed = t_seed * 214013u + 2531011u; RET((t_seed >> 16) & 0x7fff); }
 thread_local FnvCpu* t_qs;
 thread_local uint32_t t_qcmp;
+// the comparator is looked up once per qsort (fnv_guest_call went through the function table's hash for every
+// comparison: thousands per frame for the render lists)
+thread_local FnvFn t_qfn;
 int qs_cmp(const void* a, const void* b)
 {
-    uint32_t args[2] = {h2g(a), h2g(b)};
-    return (int)fnv_guest_call(*t_qs, t_qcmp, args, 2);
+    if (!t_qfn)
+    {
+        uint32_t args[2] = {h2g(a), h2g(b)};
+        return (int)fnv_guest_call(*t_qs, t_qcmp, args, 2);
+    }
+    FnvCpu& s = *t_qs;
+    uint32_t esp0 = s.esp;
+    PUSH(h2g(b));
+    PUSH(h2g(a));
+    PUSH(kGuestReturnSentinel);
+    t_qfn(s);
+    s.esp = esp0;
+    return (int)s.eax;
 }
 void c_qsort(FnvCpu& s)
 {
     FnvCpu* prev = t_qs;
     uint32_t prevc = t_qcmp;
+    FnvFn prevf = t_qfn;
     t_qs = &s;
     t_qcmp = A(3);
+    t_qfn = fnv_lookup(t_qcmp);                 // null for a host function: then the general path
     uint32_t base = A(0), num = A(1), width = A(2), esp = s.esp;
     if (num > 1 && width) qsort(GP(base), num, width, qs_cmp);
     s.esp = esp;
     t_qs = prev;
     t_qcmp = prevc;
+    t_qfn = prevf;
     RET(0);
 }
 void c_getenv(FnvCpu& s) { RET(0); }

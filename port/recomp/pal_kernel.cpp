@@ -22,6 +22,9 @@
 #include <vector>
 
 int64_t g_pal_mem[PAL_MEM_COUNT];
+#ifdef __SWITCH__
+void host_platform_guest_thread(uint32_t entry);   // host_switch2.cpp
+#endif
 
 namespace {
 int strcasecmp_portable(const char* a, const char* b);
@@ -64,6 +67,10 @@ std::condition_variable g_cv;                     // a thread created suspended 
 struct Waiter { std::condition_variable cv; };
 void wake(Obj* o) { for (Waiter* w : o->waiters) w->cv.notify_one(); }      // caller holds g_mx
 std::vector<Obj*> g_objs;
+// FNV_OBJ_LOG=1 (test host): log event/semaphore/thread creation and every SetEvent/ReleaseSemaphore with the guest
+// caller, to see who should wake a thread that waits forever (TDU's quit hang, 2026-12-19)
+static const bool g_obj_log = getenv("FNV_OBJ_LOG") != nullptr;
+thread_local uint32_t t_wait_caller;              // guest return address of the current Wait* call (for the 10 s log)
 std::map<std::string, uint32_t> g_named;
 
 uint32_t new_handle(Obj* o)
@@ -174,7 +181,7 @@ uint32_t wait_many(uint32_t n, const uint32_t* hs, bool all, uint32_t ms)
                         what += b;
                     }
                 char m[400];
-                snprintf(m, sizeof m, "[pal] thread %u waits over 10 s for:%s\n", tid, what.substr(0, 300).c_str());
+                snprintf(m, sizeof m, "[pal] thread %u waits over 10 s for:%s (from %08x)\n", tid, what.substr(0, 280).c_str(), t_wait_caller);
                 fnv_host_log(m);
             }
         }
@@ -490,10 +497,26 @@ void cs_init(uint32_t cs)
 }
 void k_InitializeCriticalSection(FnvCpu& s) { cs_init(A(0)); RET(0, 1); }
 void k_InitializeCriticalSectionAndSpinCount(FnvCpu& s) { cs_init(A(0)); RET(1, 2); }
+// Windows spins on a busy critical section before it sleeps (the game's locks are held for a few microseconds). The host
+// mutex slept at once and woke through the kernel: up to 1.9 ms per frame of the game thread in EnterCriticalSection
+// (console log 2026-12-20, build 11). The threads have cores of their own now, so a short spin finds the lock free.
+inline void cs_spin_lock(std::recursive_mutex* m)
+{
+    for (int i = 0; i < 4000; ++i)
+    {
+        if (m->try_lock()) return;
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+    m->lock();
+}
 void k_EnterCriticalSection(FnvCpu& s)
 {
     uint32_t cs = A(0);
-    cs_of(cs)->lock();
+    cs_spin_lock(cs_of(cs));
     M32(cs + 12) = cur_tid();
     ++M32(cs + 8);                                    // RecursionCount (the game never reads it, the CRT might)
     RET(0, 1);
@@ -591,6 +614,7 @@ void k_CreateEventA(FnvCpu& s)
     bool existed;
     uint32_t h = named_or_new(gstr(A(3)), o, &existed);
     set_err(existed ? 183 : 0);
+    if (g_obj_log) { char b[96]; snprintf(b, sizeof b, "[obj] event %08x manual %d from %08x tid %u\n", h, (int)o->manual, M32(s.esp), cur_tid()); fnv_host_log(b); }
     RET(h, 4);
 }
 void signal_event(uint32_t h, int how)               // 1 set, 0 reset, 2 pulse
@@ -602,7 +626,12 @@ void signal_event(uint32_t h, int how)               // 1 set, 0 reset, 2 pulse
         if (how) wake(o);
     }
 }
-void k_SetEvent(FnvCpu& s) { signal_event(A(0), 1); RET(1, 1); }
+void k_SetEvent(FnvCpu& s)
+{
+    if (g_obj_log) { char b[80]; snprintf(b, sizeof b, "[obj] SetEvent %08x from %08x tid %u\n", A(0), M32(s.esp), cur_tid()); fnv_host_log(b); }
+    signal_event(A(0), 1);
+    RET(1, 1);
+}
 void k_ResetEvent(FnvCpu& s) { signal_event(A(0), 0); RET(1, 1); }
 void k_PulseEvent(FnvCpu& s) { signal_event(A(0), 1); signal_event(A(0), 0); RET(1, 1); }
 void k_CreateSemaphoreA(FnvCpu& s)
@@ -614,10 +643,12 @@ void k_CreateSemaphoreA(FnvCpu& s)
     bool existed;
     uint32_t h = named_or_new(gstr(A(3)), o, &existed);
     set_err(existed ? 183 : 0);
+    if (g_obj_log) { char b[96]; snprintf(b, sizeof b, "[obj] semaphore %08x from %08x tid %u\n", h, M32(s.esp), cur_tid()); fnv_host_log(b); }
     RET(h, 4);
 }
 void k_ReleaseSemaphore(FnvCpu& s)
 {
+    if (g_obj_log) { char b[96]; snprintf(b, sizeof b, "[obj] ReleaseSemaphore %08x +%u from %08x tid %u\n", A(0), A(1), M32(s.esp), cur_tid()); fnv_host_log(b); }
     std::lock_guard<std::mutex> lk(g_mx);
     Obj* o = get(A(0));
     if (!o) RET(0, 3);
@@ -666,13 +697,15 @@ void k_WaitForSingleObject(FnvCpu& s)
         }
         if (r >= 0) RET((uint32_t)r, 2);
     }
+    t_wait_caller = M32(s.esp);
     RET(wait_many(1, &h, false, A(1)), 2);
 }
-void k_WaitForSingleObjectEx(FnvCpu& s) { uint32_t h = A(0); RET(wait_many(1, &h, false, A(1)), 3); }
+void k_WaitForSingleObjectEx(FnvCpu& s) { uint32_t h = A(0); t_wait_caller = M32(s.esp); RET(wait_many(1, &h, false, A(1)), 3); }
 void k_WaitForMultipleObjects(FnvCpu& s)
 {
     std::vector<uint32_t> hs(A(0));
     for (uint32_t i = 0; i < A(0); ++i) hs[i] = M32(A(1) + 4 * i);
+    t_wait_caller = M32(s.esp);
     RET(wait_many(A(0), hs.data(), A(2) != 0, A(3)), 4);
 }
 void k_CloseHandle(FnvCpu& s)
@@ -701,6 +734,7 @@ void k_CreateThread(FnvCpu& s)
     o->tid = g_next_tid.fetch_add(4);
     o->entry = fn;
     uint32_t h = new_handle(o);
+    if (g_obj_log) { char b[96]; snprintf(b, sizeof b, "[obj] thread %08x tid %u entry %08x arg %08x from %08x\n", h, o->tid, fn, arg, M32(s.esp)); fnv_host_log(b); }
     struct Start { uint32_t h, fn, arg, tid; };
     o->os_thread = fnv_host_spawn([](void* p) {
         Start st = *(Start*)p;
@@ -711,6 +745,9 @@ void k_CreateThread(FnvCpu& s)
             std::unique_lock<std::mutex> lk(g_mx);
             g_cv.wait(lk, [h] { Obj* o = get(h); return !o || o->suspend <= 0; });
         }
+#ifdef __SWITCH__
+        host_platform_guest_thread(fn);              // the host may give a known thread a core of its own
+#endif
         jmp_buf jb;
         t_exit_jmp = &jb;
         uint32_t code;

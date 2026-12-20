@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "guest_mem.h"
+void fnv_mark_main_thread();                  // fnv_recomp_rt.cpp
 #include "pal.h"
 #include "pal_d3d9.h"
 #include "pal_fs.h"
@@ -42,8 +43,12 @@ void host_platform_start();                 // after the exe is mapped, before t
 [[noreturn]] void host_platform_exit(int code);
 void host_platform_place_thread(int core);  // pin the calling thread to a core (core < 0: the next of the others)
 void host_platform_paths(const char** exe, const char** docs, const char** log);
+void host_platform_memlog();
 #endif
 
+extern int fnv_host_prof;                        // fnv_recomp_rt.cpp
+int fnv_host_prof_report(char* out, int size, uint64_t frames);
+extern std::atomic<uint32_t> g_frames_presented; // pal_d3d9.cpp
 namespace {
 struct ImportInfo { const char* dll; const char* name; const char* real; uint32_t arg_bytes; int cdecl_; };
 const ImportInfo kImports[] = {
@@ -607,7 +612,20 @@ uint32_t pal_lookup_export(const char* name) { return lookup_export(name); }
 
 // World Racing quits through ExitProcess / the end of WinMain (host_exit); no quit flag to watch.
 bool game_quit_requested() { return false; }
-void quit_if_requested() {}
+// FNV_TEST_QUIT_AT=<seconds> (TDU test host): post WM_CLOSE to the game window once, as Alt+F4 would, to test the
+// shutdown path without menus. FNV_TEST_QUIT_MSG=<hex> posts another message instead (e.g. 12 = WM_QUIT).
+void quit_if_requested()
+{
+    static const double at = getenv("FNV_TEST_QUIT_AT") ? atof(getenv("FNV_TEST_QUIT_AT")) : -1;
+    static const auto t0 = std::chrono::steady_clock::now();
+    static bool done;
+    if (done || at < 0) return;
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < at) return;
+    done = true;
+    uint32_t msg = getenv("FNV_TEST_QUIT_MSG") ? (uint32_t)strtoul(getenv("FNV_TEST_QUIT_MSG"), nullptr, 16) : 0x10u;
+    logf("[posix] test quit: posting message %x to the game window (frame %u)\n", msg, pal_d3d_frames());
+    pal_user_post(msg, 0, 0);
+}
 
 namespace {
 
@@ -617,6 +635,7 @@ void game_main()
     host_platform_place_thread(0);
 #endif
     t_ht = g_main_ht = new_thread(16u << 20);
+    fnv_mark_main_thread();
     run_tls_callbacks(t_ht, 1);
     pal_boot_stage(kBootMain);
     logf("[posix] calling the original entry point %08x\n", g_entry);
@@ -698,6 +717,8 @@ uint32_t fnv_host_thread_main(uint32_t fn, uint32_t arg)
     return fnv_guest_call(t_ht->cpu, fn, args, 1);
 }
 std::atomic<int> g_live_threads;
+std::atomic<int> g_threads_ended{0};          // guest threads that returned (TDU: only at shutdown, 2026-12-19)
+int fnv_host_threads_ended() { return g_threads_ended.load(); }
 // host threads that have ended, to be joined: a detached thread's stack is not given back on the Switch (console log
 // 2026-11-29: after ~30 car previews not even a 16 MB stack could be had). Joined at the next spawn.
 std::mutex g_done_mx;
@@ -741,6 +762,7 @@ uintptr_t fnv_host_spawn(void (*fn)(void*), void* arg)
                 g_done_threads.push_back(pthread_self());
             }
             int live = --g_live_threads;
+            g_threads_ended.fetch_add(1);
             static int nlog;
             if (nlog++ < 200) logf("[posix] thread ended (%d running)\n", live);
             return nullptr;
@@ -822,13 +844,37 @@ int main(int argc, char** argv)
 {
 #ifndef __SWITCH__
     if (const char* p = getenv("FNV_PROFILE")) prof_start(p);
+#ifndef __SWITCH__
+    // FNV_HOST_PROF=<seconds>: the game thread's time in platform calls, logged every <seconds> (fnv_recomp_rt.cpp)
+    if (const char* hp = getenv("FNV_HOST_PROF"))
+    {
+        static int every = atoi(hp) > 0 ? atoi(hp) : 10;
+        fnv_host_prof = 1;
+        std::thread([] {
+            uint32_t last = 0;
+            for (;;)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(every));
+                uint32_t f = g_frames_presented.load();
+                static char buf[1024];
+                if (fnv_host_prof_report(buf, sizeof buf, f - last)) logf("%s (%u frames)\n", buf, f - last);
+                last = f;
+            }
+        }).detach();
+    }
+#endif
 #endif
     const char* exe = nullptr;
     const char* docs = nullptr;
 #ifdef __SWITCH__
     const char* log = nullptr;
     host_platform_paths(&exe, &docs, &log);
+#ifdef FNV_PGO
+    // the instrumented build crashed before the first 2 s block reached the SD (2026-12-20): write every line at once
+    if (log && (g_log = fopen(log, "w"))) setvbuf(g_log, nullptr, _IOLBF, 4096);
+#else
     if (log && (g_log = fopen(log, "w"))) setvbuf(g_log, nullptr, _IOFBF, 256u << 10);
+#endif
 #endif
     for (int i = 1; i + 1 < argc; ++i)
     {
@@ -866,6 +912,9 @@ int main(int argc, char** argv)
 #endif
     if (const char* mo = getenv("FNV_MEMORY_ORDER")) fnv_weak_memory = !strcmp(mo, "weak");
     logf("[posix] memory order: %s\n", fnv_weak_memory ? "weak (release stores for lock unlocks)" : "x86 (plain stores)");
+#ifdef __SWITCH__
+    host_platform_memlog();
+#endif
     if (!map_exe(g_exe_path.c_str())) return 1;
     g_fixed_lo = gmemalign(16u << 20, kFixedArea);
     g_fixed_hi = g_fixed_lo + kFixedArea;
@@ -963,6 +1012,28 @@ uint32_t mwr_detail_count(uint32_t game_value)
     return v > 4000 ? 4000 : v;
 }
 double mwr_detail_dist() { return detail_pct() / 100.0; }
+
+// TDU's draw distance (tools/recomp.py tdu_lod_hook): the game's LOD factor (0xfac608) is divided by MWR_DRAW_DISTANCE
+// / 100 (tdu_settings.ini draw_distance on the Switch, 100..400 percent of the game's distances; 100 = the PC game).
+// Objects then switch to simpler models and disappear that much farther away. Only what the game has loaded (the
+// areas around the player) can be drawn: this does not stream more of the map.
+void tdu_lod_store(const void* xmm)
+{
+    static const float scale = [] {
+        const char* e = getenv("MWR_DRAW_DISTANCE");
+        int p = e ? atoi(e) : 100;
+        if (p < 100) p = 100;
+        if (p > 400) p = 400;
+        char b[96];
+        snprintf(b, sizeof b, "[tdu] draw distance: %d%% of the game's\n", p);
+        fnv_host_log(b);
+        return 100.0f / (float)p;
+    }();
+    float v;
+    memcpy(&v, xmm, 4);
+    v *= scale;
+    memcpy(g2h<void>(0xfac608u), &v, 4);
+}
 
 uint32_t mwr_view_range(uint32_t game_value)
 {

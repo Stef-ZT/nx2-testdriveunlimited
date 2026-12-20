@@ -43,9 +43,19 @@ int __wrap_pthread_detach(pthread_t) { return 0; }
 }
 
 void fnv_host_log(const char* text);
+int fnv_host_threads_ended();
+const char* pal_main_last_import_name();
+uint32_t pal_main_last_import_from();
 [[noreturn]] void host_platform_exit(int code);
+#ifdef FNV_PGO
+extern "C" void __gcov_dump(void);
+#endif
 void host_platform_place_thread(int core);   // below: pin the calling thread (core < 0: round robin)
 void quit_if_requested();                  // host_posix.cpp: the game's quit flag -> host_platform_exit
+
+// fnv_recomp_rt.cpp: game-thread time in platform calls
+extern int fnv_host_prof;
+int fnv_host_prof_report(char* out, int size, uint64_t frames);
 
 namespace {
 const char* const kDir = "sdmc:/switch/tdu";
@@ -80,6 +90,7 @@ struct Vk
     uint32_t slot = 0, image = 0;
     bool have_image = false;
     D3dVk* renderer = nullptr;
+    bool gpl = false;
 } g_vk;
 std::atomic<bool> g_exiting{false};
 // at exit, the host's own threads stop using the system services before libnx closes them (host_platform_exit)
@@ -134,19 +145,40 @@ bool vk_init()
     VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feats.features.textureCompressionBC = have.textureCompressionBC;
     feats.features.samplerAnisotropy = have.samplerAnisotropy;
+    feats.features.shaderClipDistance = have.shaderClipDistance;     // D3D9 user clip planes (ocean reflection)
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = VK_TRUE;
     feats.pNext = &f13;
-    const char* dev_ext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    // pipeline libraries (shaders compiled when the game creates them, not at their first draw), if the driver has them
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &gplf};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
+        uint32_t ne = 0;
+        vkEnumerateDeviceExtensionProperties(g_vk.phys, nullptr, &ne, nullptr);
+        std::vector<VkExtensionProperties> ex(ne);
+        vkEnumerateDeviceExtensionProperties(g_vk.phys, nullptr, &ne, ex.data());
+        int found = 0;
+        for (auto& e : ex)
+            found += !strcmp(e.extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) || !strcmp(e.extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        if (found < 2 || getenv("D3DVK_NO_GPL")) gplf.graphicsPipelineLibrary = VK_FALSE;
+        gplf.pNext = nullptr;
+    }
+    const bool use_gpl = gplf.graphicsPipelineLibrary;
+    if (use_gpl) f13.pNext = &gplf;
+    const char* dev_ext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+                             VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME};
     float prio = 1;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, g_vk.family, 1, &prio};
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &feats;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 2;
+    dci.enabledExtensionCount = use_gpl ? 4 : 2;
     dci.ppEnabledExtensionNames = dev_ext;
     if (!vk_check(vkCreateDevice(g_vk.phys, &dci, nullptr, &g_vk.dev), "vkCreateDevice")) return false;
+    g_vk.gpl = use_gpl;
+    logl("[switch] pipeline libraries: %s\n", use_gpl ? "yes" : "no");
     vkGetDeviceQueue(g_vk.dev, g_vk.family, 0, &g_vk.queue);
 
     // swap chain: FIFO (60 Hz), the game's size; the blit at Present scales if the system gives another size
@@ -266,6 +298,8 @@ void perf_split(double window_ms)
     logl("[perf] renderer thread waits for the screen: acquire %.0f%%, present %.0f%%\n",
          100 * (armTicksToNs(g_acquire_ticks) / 1e6) / window_ms, 100 * (armTicksToNs(g_queue_present_ticks) / 1e6) / window_ms);
     g_acquire_ticks = g_queue_present_ticks = 0;
+    static char hp[1024];
+    if (fnv_host_prof_report(hp, sizeof hp, np)) logl("%s\n", hp);
 }
 
 bool g_stats;                                // tdu_settings.ini stats=1: the periodic frame/GPU reports in tdu.log
@@ -362,9 +396,10 @@ void after_present(uint32_t frame)
     frame_times();
     if (frame == 1 || frame % 600 == 0)
     {
-        char st[1600];
+        char st[2400];
         d3dvk_stats(g_vk.renderer, st, sizeof st);       // also resets the counters
-        if (g_stats || frame == 1) logl("[switch] frame %u: %s; guest heap %llu MB\n", frame, st, (unsigned long long)(gmem_in_use() >> 20));
+        if (g_stats || frame == 1 || frame % 6000 == 0) logl(   // every ~100 s even with stats=0 (compile hitches)
+            "[switch] frame %u: %s; guest heap %llu MB\n", frame, st, (unsigned long long)(gmem_in_use() >> 20));
         save_pipeline_cache();
     }
 }
@@ -435,6 +470,53 @@ void audio_thread(void*)
     }
     g_audio_stopped = true;
 }
+// Game-thread sampler (stats=1, 2026-12-20): about every millisecond a thread on core 0 pauses the game thread, reads
+// its pc and lr and lets it run again. Samples go to sdmc:/switch/tdu/prof.bin: header "TDUP", version 1, the runtime
+// address of host_platform_place_thread (the ELF's load offset follows from it), then (pc, lr) pairs as u64. The build's tdu.elf
+// names the functions (tools/mwr/swprof.py).
+Handle g_game_handle;                        // set when the game thread is placed
+Thread g_sampler;
+void sampler_thread(void*)
+{
+    while (!g_game_handle && !g_exiting) svcSleepThread(10000000);
+    FILE* f = fopen("sdmc:/switch/tdu/prof.bin", "wb");
+    if (!f) { logl("[switch] sampler: cannot write prof.bin\n"); return; }
+    uint32_t hdr[2] = {0x50554454u, 1u};
+    uint64_t anchor = (uint64_t)(uintptr_t)&host_platform_place_thread;
+    fwrite(hdr, 4, 2, f);
+    fwrite(&anchor, 8, 1, f);
+    static uint64_t buf[2 * 4096];
+    uint32_t n = 0, total = 0, failed = 0;
+    while (!g_exiting)
+    {
+        svcSleepThread(1000000);
+        if (R_FAILED(svcSetThreadActivity(g_game_handle, ThreadActivity_Paused))) { ++failed; continue; }
+        ThreadContext ctx;
+        Result rc = 0;
+        for (int i = 0; i < 50; ++i)          // the pause takes effect when the thread leaves its core
+            if (R_SUCCEEDED(rc = svcGetThreadContext3(&ctx, g_game_handle))) break;
+        svcSetThreadActivity(g_game_handle, ThreadActivity_Runnable);
+        if (R_FAILED(rc)) { ++failed; continue; }
+        buf[n * 2] = ctx.pc.x;
+        buf[n * 2 + 1] = ctx.lr;
+        if (++n == 4096)
+        {
+            fwrite(buf, 16, n, f);
+            fflush(f);
+            total += n;
+            n = 0;
+        }
+    }
+    fwrite(buf, 16, n, f);
+    fclose(f);
+}
+void sampler_start()
+{
+    // above the game's priority so it gets its turn on core 0 at once; it sleeps nearly all the time
+    if (R_SUCCEEDED(threadCreate(&g_sampler, sampler_thread, nullptr, nullptr, 0x8000, 0x2A, 0)) &&
+        R_SUCCEEDED(threadStart(&g_sampler)))
+        logl("[switch] game-thread sampler on: sdmc:/switch/tdu/prof.bin\n");
+}
 void audio_start()
 {
     Result rc = audoutInitialize();
@@ -459,7 +541,7 @@ void audio_start()
     pal_vorbis_enable_decoder();
     if (R_FAILED(audoutStartAudioOut())) { logl("[switch] audoutStartAudioOut failed (no sound)\n"); return; }
     // above the game's threads so the device never runs dry
-    if (R_FAILED(threadCreate(&g_audio_thread, audio_thread, nullptr, nullptr, 0x10000, 0x2B, -2)) ||
+    if (R_FAILED(threadCreate(&g_audio_thread, audio_thread, nullptr, nullptr, 0x10000, 0x2B, 0)) ||
         R_FAILED(threadStart(&g_audio_thread)))
     {
         logl("[switch] audio thread failed (no sound)\n");
@@ -630,6 +712,14 @@ void poll_pad()
 } // namespace
 
 // ---- host_posix.cpp's platform hooks -----------------------------------------------------------------------------------
+// the process's memory at start (2026-12-20: the bigger PGO build crashed while loading the exe; memory is tight)
+void host_platform_memlog()
+{
+    uint64_t total = 0, used = 0;
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    logl("[switch] memory: %llu MB in use of %llu MB\n", (unsigned long long)(used >> 20), (unsigned long long)(total >> 20));
+}
 void host_platform_paths(const char** exe, const char** docs, const char** log)
 {
     mkdir(kDir, 0777);
@@ -643,9 +733,24 @@ void host_platform_paths(const char** exe, const char** docs, const char** log)
     *log = "sdmc:/switch/tdu/tdu.log";
 }
 
-// Thread placement ("game main thread on 0, renderer on 2, the rest on the others"): libnx starts
+// Thread placement ("main loop and audio on 0, game main thread on 1, renderer on 2, physics on 3, the rest on 4-5"): libnx starts
 // every pthread on the process's default core, so without this the game, its workers and the renderer share one core.
 // core < 0: the next core of the others, round robin. Only cores in the process's core mask (kaiHEN: 0x3F).
+// 2026-12-20: the game main thread (asked for as core 0) gets core 1 to itself. Core 0 had the process's main loop and
+// the audio thread (priority above the game's, created on the default core) too, and their time counted as the game
+// thread's: core 0 = main loop + audio, 1 = game, 2 = renderer, 3 = physics, 4-5 = the game's other threads.
+// TDU's physics thread ("PhysThread", entry 0x81f0b0, created by 0x84d997 when PHYSICSTHREAD is on: it is) gets
+// core 3 to itself (2026-12-20); it shared cores 3-5 with the sound engine's threads, and the game thread waits for it
+void host_platform_place_thread(int core);
+void host_platform_guest_thread(uint32_t entry)
+{
+    if (entry == 0x81f0b0u)
+    {
+        host_platform_place_thread(3);
+        logl("[switch] physics thread on core 3\n");
+    }
+}
+
 void host_platform_place_thread(int core)
 {
     static uint64_t mask = [] {
@@ -658,10 +763,13 @@ void host_platform_place_thread(int core)
     {
         int others[64], n = 0;
         for (int c = 0; c < 64; ++c)
-            if ((mask >> c & 1) && c != 0 && c != 2) others[n++] = c;
+            if ((mask >> c & 1) && c > 3) others[n++] = c;
+        if (!n) for (int c = 0; c < 64; ++c) if ((mask >> c & 1) && c != 1 && c != 2) others[n++] = c;
         if (!n) return;
         core = others[next.fetch_add(1) % n];
     }
+    if (core == 0) g_game_handle = threadGetCurHandle();   // the game main thread (the sampler reads it)
+    if (core == 0 && (mask >> 1 & 1)) core = 1;          // the game main thread
     if (!(mask >> core & 1)) return;
     Result rc = svcSetThreadCoreMask(threadGetCurHandle(), core, 1ull << core);
     if (R_FAILED(rc)) logl("[switch] placing a thread on core %d failed (%#x)\n", core, rc);
@@ -707,11 +815,29 @@ void read_settings()
     const char* path = "sdmc:/switch/tdu/tdu_settings.ini";
     char resolution[16] = "1080";
     int stats = 0;
+    int draw_distance = 120;                    // percent of the PC game's (also when an older file lacks the line)
     if (FILE* f = fopen(path, "r"))
     {
         char line[256];
-        while (fgets(line, sizeof line, f)) { sscanf(line, " resolution = %15s", resolution); sscanf(line, " stats = %d", &stats); }
+        bool has_stats = false, has_dd = false;
+        while (fgets(line, sizeof line, f))
+        {
+            sscanf(line, " resolution = %15s", resolution);
+            if (sscanf(line, " stats = %d", &stats) == 1) has_stats = true;
+            if (sscanf(line, " draw_distance = %d", &draw_distance) == 1) has_dd = true;
+        }
         fclose(f);
+        // a file from an older build lacks the newer options: add them with their defaults (user, 2026-12-20)
+        if (!has_stats || !has_dd)
+            if (FILE* a = fopen(path, "a"))
+            {
+                if (!has_stats)
+                    fputs("\n# stats=1 writes frame-rate and GPU reports to tdu.log every 600 frames (for troubleshooting)\nstats=0\n", a);
+                if (!has_dd)
+                    fputs("\n# draw_distance: how far away objects stay detailed and visible, in percent of the PC game (100..400).\n"
+                          "#                More costs frame rate.\ndraw_distance=120\n", a);
+                fclose(a);
+            }
     }
     else if (FILE* f = fopen(path, "w"))
     {
@@ -720,7 +846,10 @@ void read_settings()
               "#             auto = 720 handheld and 1080 docked (as the console is when the game starts)\n"
               "resolution=1080\n"
               "# stats=1 writes frame-rate and GPU reports to tdu.log every 600 frames (for troubleshooting)\n"
-              "stats=0\n", f);
+              "stats=0\n"
+              "# draw_distance: how far away objects stay detailed and visible, in percent of the PC game (100..400).\n"
+              "#                More costs frame rate.\n"
+              "draw_distance=120\n", f);
         fclose(f);
     }
     bool docked = appletGetOperationMode() == AppletOperationMode_Console;
@@ -732,6 +861,10 @@ void read_settings()
     setenv("MWR_RES", res, 1);
     setenv("MWR_PAD_ALWAYS", "1", 1);
     g_stats = stats != 0;
+    fnv_host_prof = g_stats;                // game-thread time in platform calls ([perf] line)
+    char dd[16];
+    snprintf(dd, sizeof dd, "%d", draw_distance);
+    setenv("MWR_DRAW_DISTANCE", dd, 1);
     if (g_stats) setenv("FNV_GPU_PASS_EVERY", "600", 1);
     else setenv("MWR_LOG_EVERY", "1000000000", 1);         // no "[d3d9] frame N presented" lines
     pal_user_set_screen((int)kWidth, (int)kHeight);    // GetSystemMetrics: the desktop the window sits on
@@ -745,7 +878,7 @@ void host_platform_start()
     {
         uint64_t m = 0;
         svcGetInfo(&m, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
-        logl("[switch] core mask %#llx; game main thread on 0, renderer on 2, the rest on the others\n", (unsigned long long)m);
+        logl("[switch] core mask %#llx; main loop and audio on 0, game main thread on 1, renderer on 2, physics on 3, the rest on 4-5\n", (unsigned long long)m);
     }
     logl("[switch] Test Drive Unlimited recompiled, Switch 2 build %s %s; applet type %d\n", __DATE__, __TIME__, (int)appletGetAppletType());
     if (appletGetAppletType() != AppletType_Application)
@@ -755,6 +888,7 @@ void host_platform_start()
     hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);      // a single Joy-Con is held sideways
     for (int i = 0; i < 3; ++i) padInitialize(&g_pads[i], kPadIds[i]);
     audio_start();
+    if (g_stats) sampler_start();
     if (!vk_init()) { logl("[switch] no Vulkan: nothing can be shown\n"); host_platform_exit(4); }
     D3dVkConfig cfg{};
     cfg.phys = g_vk.phys;
@@ -766,6 +900,7 @@ void host_platform_start()
     cfg.after_present = after_present;
     load_pipeline_cache();
     cfg.pipeline_cache_data = g_pipeline_seed.data();
+    cfg.gpl = g_vk.gpl;
     cfg.pipeline_cache_size = g_pipeline_seed.size();
     g_vk.renderer = d3dvk_create(cfg);
     g_pipeline_seed = std::vector<uint8_t>();
@@ -791,10 +926,19 @@ void host_platform_start()
             static uint64_t still_since;
             uint32_t f = pal_d3d_frames();
             uint64_t now = armGetSystemTick();
+            // a guest thread ending means the game is shutting down: TDU's threads live for the whole session (no
+            // "thread ended" in a 66,000-frame console log); its menu Quit ends some, then stops drawing and never exits
+            // (2026-12-19). Then 3 s without a frame are enough.
+            static int ended_at_frame = -1;
+            int ended = fnv_host_threads_ended();
+            if (ended > 0 && ended_at_frame < 0) ended_at_frame = (int)f;
+            uint64_t limit = ended_at_frame >= 0 ? 3000000000ull : 20000000000ull;
             if (f != last_frames || f < 600 || appletGetFocusState() != AppletFocusState_InFocus) { last_frames = f; still_since = now; }
-            else if (armTicksToNs(now - still_since) > 20000000000ull)
+            else if (armTicksToNs(now - still_since) > limit)
             {
-                logl("[switch] no frame for 20 s after the game was running (Quit): closing\n");
+                logl("[switch] no frame for %u s after the game was running (Quit; %d threads ended): closing; main thread's "
+                     "last import %s from %08x\n", (unsigned)(limit / 1000000000ull), ended, pal_main_last_import_name(),
+                     pal_main_last_import_from());
                 host_platform_exit(0);
             }
         }
@@ -833,6 +977,18 @@ void host_platform_start()
          g_renderer_stopped ? "stopped" : "running", g_audio_stopped ? "stopped" : "running");
     if (g_renderer_stopped && g_vk.dev) vkDeviceWaitIdle(g_vk.dev);   // the GPU's last work, before nvdrv closes
     fflush(nullptr);
+#ifdef FNV_PGO
+    // PGO=gen build: write the run's profile (one .gcda per object) to sdmc:/switch/tdu/pgo/ (Makefile)
+    {
+        chdir(kDir);
+        mkdir("pgo", 0777);
+        const uint64_t t1 = armGetSystemTick();
+        __gcov_dump();
+        logl("[switch] PGO profile written to %s/pgo in %llu ms\n", kDir,
+             (unsigned long long)(armTicksToNs(armGetSystemTick() - t1) / 1000000ull));
+        fflush(nullptr);
+    }
+#endif
     // an application asks the system to end it: libnx closes the services, sends ISelfController::Exit and waits;
     // every game thread ends with the process (returning to hbloader would leave them running)
     __nx_applet_exit_mode = 1;

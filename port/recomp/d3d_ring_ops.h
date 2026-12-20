@@ -40,4 +40,5 @@ enum D3dOp : uint32_t
     OP_RESIZE = 31,             // back buffer width, height
     OP_SET_TRANSFORM = 32,      // state, float[16]
     OP_UPLOAD_BUFFER_FLAGS = 33, // id, offset, size, lock flags (0x1000 NOOVERWRITE, 0x2000 DISCARD), data
+    OP_CLIP_PLANE = 34,         // index (0..5), float[4] (clip space with a vertex shader, as D3D9)
 };

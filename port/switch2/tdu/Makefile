@@ -16,7 +16,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE	:=	Test Drive Unlimited
 APP_AUTHOR	:=	Stef-ZT
-APP_VERSION	:=	0.1.1
+APP_VERSION	:=	0.2.0
 TARGET		:=	tdu
 
 REPO	:=	$(abspath $(TOPDIR)/../../..)
@@ -52,6 +52,25 @@ ifeq ($(LTO),1)
 CFLAGS	+=	-flto
 CXXFLAGS	+=	-flto
 LDFLAGS	+=	-flto=$(LTO_JOBS) $(OPT) -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks
+endif
+# PGO (profile-guided optimisation; 2026-12-20): PGO=gen builds an instrumented nro that writes one .gcda per object to
+# sdmc:/switch/tdu/pgo/ when the app closes (host_platform_exit). Copy that folder to out/pgo, then PGO=use builds with
+# it (functions without data are compiled as usual). Each mode wants its own BUILD folder: the names are relative to it.
+PGO	?=
+PGO_DIR	?=	$(REPO)/out/pgo
+# Only the lifted shards are instrumented, with edge counters only (no value profiling: it put a profiler call at every
+# indirect call, and the first instrumented build, 77 MB of code, crashed at start, likely out of memory).
+PGO_GEN	:=	-fprofile-arcs -fprofile-dir=pgo -fprofile-update=atomic -fprofile-prefix-path=$(BUILD)
+ifeq ($(PGO),gen)
+CFLAGS	+=	-DFNV_PGO
+CXXFLAGS	+=	-DFNV_PGO
+LDFLAGS	+=	-fprofile-arcs
+recomp_%.o: CXXFLAGS += $(PGO_GEN)
+endif
+# use: the same files as gen (the lifted shards), only the edge counts gen recorded (no value profiling); -fprofile-correction:
+# the game quits with threads still inside functions, so some counts do not add up (2026-12-20: "not flow-consistent")
+ifeq ($(PGO),use)
+recomp_%.o: CXXFLAGS += -fprofile-use=$(PGO_DIR) -fno-profile-values -fprofile-correction -fprofile-partial-training -Wno-missing-profile -fprofile-prefix-path=$(BUILD)
 endif
 LIBS	:=	$(VKD3D)/.libs/libvkd3d-shader.a $(OUNCEVK) -lmpg123 -lvorbisfile -lvorbis -logg -lavcodec -lswresample -ldav1d -lavutil -lz -lnx -lstdc++ -lm
 LIBDIRS	:=	$(PORTLIBS) $(LIBNX)

@@ -44,7 +44,8 @@ std::string g_vroot;      // host folder shown to the game as C:\TDU
 // TDU's radio: Euro/Bnk/Sound/Radio/<station>.station lists a station's songs (UTF-16: "name", the count, then per
 // song "file.mp3" "title" "artist"); the files are Euro/Radio/<station>/<file>. When that folder holds MP3s, the list
 // is made from them instead ("Title - Artist.mp3" as the game names its own; else the name is the title), so songs
-// are added by copying files. The game (0x7c7540) takes at most 30 songs and 63 characters per name. Written to
+// are added by copying files. The game (0x7c7540) takes 63 characters per name and
+// reads the list into a ~2 KB buffer: a longer list overflows it and crashes at start (2026-12-19, 19 short names). Written to
 // <game>/_radio/ once per run; the game's own list stays untouched.
 std::string radio_station(const std::string& path)
 {
@@ -70,7 +71,8 @@ std::string radio_station(const std::string& path)
         std::string n = e.path().filename().string();
         if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, ".mp3")) songs.push_back(n);
     }
-    // the game holds 30 songs per station: with more, each start takes a different 30 (all of them over time)
+    // the list must stay under ~2 KB (UTF-16, 2 bytes a character): with more songs than fit, each start takes a
+    // different random set (all of them over time)
     std::string skipped;
     std::vector<std::string> ok;
     for (const std::string& f : songs)        // the game turns names into 8-bit text (wcstombs): plain ASCII only
@@ -79,12 +81,28 @@ std::string radio_station(const std::string& path)
     songs.swap(ok);
     size_t total = songs.size();
     if (songs.empty()) return out;
-    if (songs.size() > 30)
+    auto line_of = [&](const std::string& f) {
+        std::string stem = f.substr(0, f.size() - 4), title = stem, artist;
+        size_t d = stem.find(" - ");
+        if (d != std::string::npos) { title = stem.substr(0, d); artist = stem.substr(d + 3); }
+        // the game's list reader (0x7c7480) is not used to empty "" fields
+        if (title.empty()) title = station;
+        if (artist.empty()) artist = station;
+        return "\"" + f + "\"\t\"" + title.substr(0, 63) + "\"\t\"" + artist.substr(0, 63) + "\"\r\n";
+    };
+    std::mt19937 rng((uint32_t)std::chrono::steady_clock::now().time_since_epoch().count() ^ (uint32_t)std::hash<std::string>()(station));
+    std::shuffle(songs.begin(), songs.end(), rng);
+    const size_t budget = 2000 / 2 - 1;       // characters (bytes / 2, minus the byte-order mark), a margin below 2 KB
+    size_t used = station.size() + 4 + 4;     // "name"\r\n and the count line
+    std::vector<std::string> picked;
+    for (const std::string& f : songs)
     {
-        std::mt19937 rng((uint32_t)std::chrono::steady_clock::now().time_since_epoch().count() ^ (uint32_t)std::hash<std::string>()(station));
-        std::shuffle(songs.begin(), songs.end(), rng);
-        songs.resize(30);
+        size_t len = line_of(f).size();
+        if (used + len > budget) continue;    // a shorter name later may still fit
+        used += len;
+        picked.push_back(f);
     }
+    songs.swap(picked);
     std::sort(songs.begin(), songs.end());
     std::u16string t;
     auto put = [&](const std::string& u8) {          // UTF-8 file names -> UTF-16 (BMP)
@@ -101,14 +119,7 @@ std::string radio_station(const std::string& path)
     put("\"" + station + "\"\r\n");
     int n = 0;
     std::string body;
-    for (const std::string& f : songs)
-    {
-        std::string stem = f.substr(0, f.size() - 4), title = stem, artist;
-        size_t d = stem.find(" - ");
-        if (d != std::string::npos) { title = stem.substr(0, d); artist = stem.substr(d + 3); }
-        body += "\"" + f + "\"\t\"" + title.substr(0, 63) + "\"\t\"" + artist.substr(0, 63) + "\"\r\n";
-        ++n;
-    }
+    for (const std::string& f : songs) { body += line_of(f); ++n; }
     put(std::to_string(n) + "\r\n" + body);
     fs::create_directories(g_vroot + "/_radio", ec);
     std::string gen = g_vroot + "/_radio/" + station + ".station";

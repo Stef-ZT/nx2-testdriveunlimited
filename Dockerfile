@@ -6,20 +6,21 @@
 FROM docker.io/devkitpro/devkita64:20260219 AS devkit
 ARG REPO=https://pkg.ouncebrew.org
 ARG SIGNER=DFEAE7FA965D1E6C0D41D4D75DB9FDBFA4A4DE29
-ARG VERSION=20261117.1-1
+# OunceVK 20261123.1 (ZCULL, compressed render targets, NAK compiler work) on libounce 20261125 (the last libounce
+# built with GCC 15, the compiler of this devkitA64 image); libkaihen 20261117.1
+ARG PACKAGES="libounce-20261125-1 ouncevk-20261123.1-1 libkaihen-20261117.1-1"
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN set -eu; cd /tmp; \
     curl -fsSL -o ounce.gpg "$REPO/ounce.gpg"; \
     dkp-pacman-key --add ounce.gpg; \
     dkp-pacman-key --lsign-key "$SIGNER"; \
-    for p in libounce ouncevk libkaihen; do \
-        f="$p-$VERSION-any.pkg.tar.zst"; \
-        curl -fsSL -o "$f" "$REPO/$f"; \
-        curl -fsSL -o "$f.sig" "$REPO/$f.sig"; \
+    for f in $PACKAGES; do \
+        curl -fsSL -o "$f-any.pkg.tar.zst" "$REPO/$f-any.pkg.tar.zst"; \
+        curl -fsSL -o "$f-any.pkg.tar.zst.sig" "$REPO/$f-any.pkg.tar.zst.sig"; \
     done; \
     dkp-pacman -U --noconfirm --overwrite '/opt/devkitpro/libounce/*' --overwrite '/opt/devkitpro/portlibs/switch2/*' \
         --overwrite /opt/devkitpro/switch2vars.sh \
-        libounce-$VERSION-any.pkg.tar.zst ouncevk-$VERSION-any.pkg.tar.zst libkaihen-$VERSION-any.pkg.tar.zst; \
+        $(for f in $PACKAGES; do printf '%s-any.pkg.tar.zst ' "$f"; done); \
     rm -f /tmp/*.pkg.tar.zst* /tmp/ounce.gpg
 
 FROM docker.io/library/debian:trixie

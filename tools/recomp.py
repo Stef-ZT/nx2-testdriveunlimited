@@ -612,6 +612,42 @@ def view_range_hook(img, shards):
     return out
 
 
+def tdu_lod_hook(shards):
+    """TDU's LOD factor (gEdRender.LODFactor, 0xfac608, per OpenTestDriveUnlimited's decomp): 0x994ae0 sets it each
+    frame (1.0 at least); an object's LOD is picked from distance^2 * factor^2, past the last LOD it is not drawn. Both
+    stores go through tdu_lod_store() (host_posix.cpp), which divides the factor by the draw_distance setting."""
+    out, n = [], 0
+    for src in shards:
+        for a in ('00994b9f', '00994bb0'):
+            line = 'memcpy((void*)FNV_G((uint32_t)(0u + 0xfac608u)), X(0), 4);  // %s movss dword ptr [0xfac608], xmm0' % a
+            if line in src:
+                n += src.count(line)
+                src = src.replace(line, 'tdu_lod_store(X(0));  // %s movss dword ptr [0xfac608], xmm0 (draw distance)' % a)
+                if 'void tdu_lod_store(' not in src:
+                    src = src.replace('#include "fnv_recomp.h"\n', '#include "fnv_recomp.h"\nvoid tdu_lod_store(const void* xmm);\n', 1)
+        out.append(src)
+    print('draw distance hook: %d of 2 stores' % n, flush=True)
+    return out
+
+
+def tdu_sound_node_guard(shards):
+    """TDU's sound mixer walks its node tree on a sound thread (0x612280 -> 0x6121b0 per node) and calls each node's
+    virtual methods [vtbl+0xc] and [vtbl+0x10]. Entering a shop (Rad Rabbit, 2026-12-20, build 13) a node in the tree
+    had a null vtable (freed or not yet built by the loading thread): call 0 -> trap. A node without a vtable is skipped
+    for that mix (the epilogue at 0x612265 balances the stack) and reported once."""
+    out, n = [], 0
+    for src in shards:
+        for a in ('006121de', '00612257'):
+            line = 's.edx = (uint32_t)(M32((uint32_t)(0u + s.esi)));  // %s mov edx, dword ptr [esi]' % a
+            if line in src:
+                n += src.count(line)
+                src = src.replace(line, line + '\n    if (!s.edx) { fnv_rtrap_soft(0x%su, "sound node without a vtable: skipped"); '
+                                  'goto L_00612265; }' % a)
+        out.append(src)
+    print('sound node guard: %d of 2 sites' % n, flush=True)
+    return out
+
+
 def detail_hooks(shards):
     """World Racing's fixed detail limits (all for View distance = high), each routed through a host function so the
     "detail" setting (host_posix.cpp, a percentage) can raise them. Found by their instructions, so every exe version:
@@ -726,6 +762,8 @@ def main():
     iat = {} if a.no_inline_imports else {va: n.split('!', 1)[1] for va, n in img.imports().items()}
     shards = rc.shards(a.shards, x87_regs=not a.no_x87_regs, iat=iat, leaf_max=a.leaf_max,
                        stack_slots=not a.no_stack_slots, callee_saved=not a.no_callee_saved, small_max=a.small_max)
+    shards = tdu_lod_hook(shards)
+    shards = tdu_sound_node_guard(shards)
     names_out = {'recomp_%02d.cpp' % k for k in range(len(shards))}
     for old in OUT.glob('recomp_*.cpp'):
         if old.name not in names_out:

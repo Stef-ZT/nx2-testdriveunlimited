@@ -13,6 +13,13 @@
 // releases are destroyed once the GPU has finished every frame that may use them (no mid-frame waits); a buffer the
 // CPU rewrites while an earlier frame may still read it gets fresh memory (renaming) instead of a wait.
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <atomic>
 #include "d3d_vk.h"
 
 #include <math.h>
@@ -38,6 +45,8 @@ namespace {
 enum : uint32_t
 {
     B_VS_CONST = 0, B_PS_CONST = 1, B_VS_INT = 2, B_PS_INT = 3, B_VS_BOOL = 4, B_PS_BOOL = 5,
+    B_ALPHA_REF = 6,                // pixel shaders: alpha-test reference (a buffer, so it is not compiled in)
+    B_CLIP = 7,                     // vertex shaders: the 6 user clip planes (D3DRS_CLIPPLANEENABLE), 96 bytes
     B_PS_TEX = 8,                   // 16 pixel shader samplers: 8..23
     B_VS_TEX = 24,                  // 4 vertex shader samplers: 24..27
     B_COUNT = 28,
@@ -115,7 +124,7 @@ VkFormat srgb_of(VkFormat f)
 // ---- D3D9 enums --------------------------------------------------------------------------------------------------------
 enum RS : uint32_t
 {
-    ZENABLE = 7, FILLMODE = 8, ZWRITEENABLE = 14, ALPHATESTENABLE = 15, SRCBLEND = 19, DESTBLEND = 20, CULLMODE = 22,
+    CLIPPLANEENABLE = 152, ZENABLE = 7, FILLMODE = 8, ZWRITEENABLE = 14, ALPHATESTENABLE = 15, SRCBLEND = 19, DESTBLEND = 20, CULLMODE = 22,
     ZFUNC = 23, ALPHAREF = 24, ALPHAFUNC = 25, ALPHABLENDENABLE = 27, STENCILENABLE = 52, STENCILFAIL = 53,
     STENCILZFAIL = 54, STENCILPASS = 55, STENCILFUNC = 56, STENCILREF = 57, STENCILMASK = 58, STENCILWRITEMASK = 59,
     COLORWRITEENABLE = 168, BLENDOP = 171, SCISSORTESTENABLE = 174, SLOPESCALEDEPTHBIAS = 175, TWOSIDEDSTENCILMODE = 185,
@@ -248,6 +257,16 @@ struct Shader
     bool sm1 = false;
     std::map<uint32_t, VkShaderModule> sm1_modules;
     std::string name;
+    // pipeline libraries (VK_EXT_graphics_pipeline_library), compiled on a worker as soon as the game creates the shader,
+    // so a draw only links: vertex shaders use fixed ps_2_x input slots (vs_canon) instead of one module per pixel shader
+    bool sm3 = false;
+    VkShaderModule vs_canon = VK_NULL_HANDLE;
+    VkPipeline lib = VK_NULL_HANDLE;            // vs: pre-rasterization library; ps: fragment library, alpha test off
+    std::map<uint32_t, VkPipeline> ps_lib_af;   // ps: fragment libraries with alpha test (per D3DCMP function)
+    std::map<uint32_t, std::pair<VkShaderModule, VkPipeline>> clip_vs;   // vs: per clip-plane mask (module, library)
+    std::shared_future<void> job;
+    std::shared_ptr<std::atomic<bool>> claimed;    // the job was taken (by a worker, or by a draw that needed it now)
+    std::function<void()> run;                     // runs the job if nobody took it yet
 };
 struct Decl { std::vector<Elem> el; uint32_t key; };
 struct Stream { uint32_t id = 0, offset = 0, stride = 0, freq = 1; };
@@ -293,7 +312,7 @@ struct D3dVk
     // counters for the log (since the last stats call)
     uint64_t st_pipelines = 0, st_submits = 0, st_renames = 0, st_rename_kb = 0, st_gpu_copies = 0, st_waits = 0;
     uint64_t st_nooverwrite = 0, st_discards = 0;
-    uint64_t st_barriers = 0, st_uploads = 0, st_upload_kb = 0, st_img_clears = 0, st_blits = 0;   // outside-pass GPU work
+    uint64_t st_barriers = 0, st_uploads = 0, st_upload_kb = 0, st_img_clears = 0, st_blits = 0, st_dedicated = 0, dedicated_bytes = 0;   // outside-pass GPU work
     uint64_t st_const_bytes = 0, st_pipe_lookups = 0, st_pushes = 0, st_pushed = 0, st_pipe_binds = 0, st_passes = 0;
     uint64_t st_max_draws = 0, st_frame_draws0 = 0;
     double st_submit_ms = 0;
@@ -339,6 +358,51 @@ struct D3dVk
     VkPipelineLayout pipe_layout;
     std::unordered_map<std::string, VkPipeline> pipelines;
     std::unordered_map<uint64_t, VkShaderModule> vs_modules;         // (vs id << 32 | ps id)
+    // ---- pipeline libraries: worker threads, and the small vertex-input / fragment-output libraries by key
+    std::unordered_map<std::string, VkPipeline> vi_libs, fo_libs;
+    std::mutex log_mx;
+    std::mutex pool_mx;
+    std::condition_variable pool_cv;
+    std::deque<std::function<void()>> pool_q;
+    std::vector<std::thread> workers;
+    bool pool_stop = false;
+    uint64_t st_libs = 0, st_late_libs = 0, st_links = 0;
+    float alpha_ref_up = -1; VkDeviceSize alpha_ref_off = 0;
+    float clip[6][4] = {}; uint32_t clip_ver = 1, clip_up_ver = 0;
+    std::shared_future<void> run_job(std::function<void()> fn)
+    {
+        auto task = std::make_shared<std::packaged_task<void()>>(std::move(fn));
+        std::shared_future<void> f = task->get_future().share();
+        if (workers.empty()) { (*task)(); return f; }
+        { std::lock_guard<std::mutex> l(pool_mx); pool_q.push_back([task] { (*task)(); }); }
+        pool_cv.notify_one();
+        return f;
+    }
+    void start_pool(int n)
+    {
+        for (int i = 0; i < n; ++i)
+            workers.emplace_back([this] {
+                for (;;)
+                {
+                    std::function<void()> fn;
+                    {
+                        std::unique_lock<std::mutex> l(pool_mx);
+                        pool_cv.wait(l, [this] { return pool_stop || !pool_q.empty(); });
+                        if (pool_q.empty()) return;
+                        fn = std::move(pool_q.front());
+                        pool_q.pop_front();
+                    }
+                    fn();
+                }
+            });
+    }
+    void stop_pool()
+    {
+        { std::lock_guard<std::mutex> l(pool_mx); pool_stop = true; }
+        pool_cv.notify_all();
+        for (auto& t : workers) t.join();
+        workers.clear();
+    }
     struct SamplerKey
     {
         uint32_t v[11];
@@ -366,7 +430,7 @@ struct D3dVk
     struct PushedUbo { VkBuffer buf; VkDeviceSize off, range; };
     bool push_known[B_COUNT] = {};     // binding b holds pushed_img[b] / pushed_ubo[b] in this command buffer
     PushedImage pushed_img[B_COUNT];
-    PushedUbo pushed_ubo[6];
+    PushedUbo pushed_ubo[8];
     struct { bool valid = false; uint32_t vs = 0, ps = 0; uint64_t ver = 0; } lasti;   // images pushed for these
     void forget_push() { memset(push_known, 0, sizeof push_known); lasti.valid = false; }
     void forget_state() { forget_push(); lastp.valid = false; lastdims.valid = false; dyn_dirty = true; }
@@ -449,6 +513,7 @@ struct D3dVk
     std::set<std::string> warned;
     void warn(const std::string& m)
     {
+        std::lock_guard<std::mutex> l(log_mx);
         if (warned.size() > 400 || !warned.insert(m).second) return;
         std::string s = "[vk] " + m + "\n";
         cfg.log(s.c_str());
@@ -500,8 +565,21 @@ struct D3dVk
         }
         return false;
     }
+    // block -2: an image's own VkDeviceMemory (alloc_dedicated), freed with the image
+    bool alloc_dedicated(const VkMemoryRequirements& req, VkImage image, Alloc& out)
+    {
+        int type = mem_type(req.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type < 0) return false;
+        VkMemoryDedicatedAllocateInfo di{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, image, VK_NULL_HANDLE};
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &di, req.size, (uint32_t)type};
+        if (vkAllocateMemory(dev, &ai, nullptr, &out.mem) != VK_SUCCESS) return false;
+        out.offset = 0; out.size = req.size; out.map = nullptr; out.block = -2; out.type = type;
+        dedicated_bytes += req.size;
+        return true;
+    }
     void release(int pool, Alloc& a)
     {
+        if (a.block == -2) { vkFreeMemory(dev, a.mem, nullptr); dedicated_bytes -= a.size; --st_dedicated; a = Alloc{}; return; }
         if (a.block < 0) return;
         auto& fr = blocks[pool][a.type][a.block].free_ranges;
         VkDeviceSize off = a.offset, size = a.size;
@@ -818,9 +896,19 @@ struct D3dVk
             warn("texture " + std::to_string(t->w) + "x" + std::to_string(t->h) + " format " + std::to_string(fmt) + " not created");
             return;
         }
-        VkMemoryRequirements req;
-        vkGetImageMemoryRequirements(dev, t->image, &req);
-        if (!alloc(0, req, false, t->mem)) { warn("out of image memory"); vkDestroyImage(dev, t->image, nullptr); return; }
+        VkMemoryDedicatedRequirements dr{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        VkMemoryRequirements2 req2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dr};
+        VkImageMemoryRequirementsInfo2 ri{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, nullptr, t->image};
+        vkGetImageMemoryRequirements2(dev, &ri, &req2);
+        const VkMemoryRequirements& req = req2.memoryRequirements;
+        // targets the driver wants alone get their own memory: OunceVK compresses those (>= 2 MiB) and ZCULLs depth
+        // capped: the game's start-up video-memory probe makes ~1000 1024x1024 targets; dedicating all of them ran the
+        // console out of memory (log 2026-12-18). 96 MB covers the real screen targets.
+        bool own = (t->is_target || t->is_depth) && (dr.requiresDedicatedAllocation ||
+                   (dr.prefersDedicatedAllocation && dedicated_bytes + req.size <= (96ull << 20)));
+        if (!(own ? alloc_dedicated(req, t->image, t->mem) : alloc(0, req, false, t->mem)))
+        { warn("out of image memory"); vkDestroyImage(dev, t->image, nullptr); return; }
+        if (own) ++st_dedicated;
         vkBindImageMemory(dev, t->image, t->mem.mem, t->mem.offset);
         VkImageAspectFlags aspect = t->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         to_general(t->image, aspect);
@@ -1003,6 +1091,7 @@ struct D3dVk
     void create_shader(uint32_t id, uint32_t stage, const uint32_t* tokens, uint32_t bytes)
     {
         ++pipe_ver;
+        if (auto old = shaders.find(id); old != shaders.end() && old->second->job.valid()) { old->second->run(); old->second->job.wait(); }
         lasti.valid = false;
         auto sh = std::make_unique<Shader>();
         sh->id = id; sh->stage = stage;
@@ -1038,11 +1127,27 @@ struct D3dVk
         sh->sig.next = nullptr;
         sh->cbytes = const_bytes(sh->tokens, stage ? kPsConsts : kVsConsts);
         sh->ok = true;
+        sh->sm3 = !sh->tokens.empty() && ((sh->tokens[0] >> 8) & 0xff) >= 3;
         if (stage)
         {
             sh->sm1 = !sh->tokens.empty() && ((sh->tokens[0] >> 8) & 0xff) < 2;
             sh->ps_modules[8] = compile(*sh, nullptr, 8);
             if (!sh->ps_modules[8]) sh->ok = false;
+        }
+        else if (cfg.gpl && !sh->sm3)
+            sh->vs_canon = compile(*sh, nullptr, 8, 0, true);
+        // the slow part (the driver's compile) on a worker, now, not at the first draw
+        Shader* raw = sh.get();
+        if (cfg.gpl && sh->ok && (stage ? !sh->sm1 && !sh->sm3 : sh->vs_canon != VK_NULL_HANDLE))
+        {
+            auto claimed = std::make_shared<std::atomic<bool>>(false);
+            auto task = std::make_shared<std::packaged_task<void()>>([this, raw] {
+                raw->lib = stage_lib(*raw, raw->stage ? raw->ps_modules[8] : raw->vs_canon);
+            });
+            sh->claimed = claimed;
+            sh->job = task->get_future().share();
+            sh->run = [claimed, task] { if (!claimed->exchange(true)) (*task)(); };
+            run_job(sh->run);
         }
         shaders[id] = std::move(sh);
     }
@@ -1108,7 +1213,7 @@ struct D3dVk
         lastdims.dims = d;
         return d;
     }
-    VkShaderModule compile(Shader& sh, Shader* ps, uint32_t alpha_func = 8, uint32_t dims = 0)
+    VkShaderModule compile(Shader& sh, Shader* ps, uint32_t alpha_func = 8, uint32_t dims = 0, bool canon = false, uint32_t clip_mask = 0)
     {
         bool is_ps = sh.stage != 0;
         std::vector<vkd3d_shader_resource_binding> binds;
@@ -1141,12 +1246,32 @@ struct D3dVk
         params[0].data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32;
         params[0].u.immediate_constant.u.u32 = alpha_func;     // D3DCMP and vkd3d_shader_comparison_func agree (1..8)
         params[1].name = VKD3D_SHADER_PARAMETER_NAME_ALPHA_TEST_REF;
-        params[1].type = VKD3D_SHADER_PARAMETER_TYPE_SPECIALIZATION_CONSTANT;
+        params[1].type = VKD3D_SHADER_PARAMETER_TYPE_BUFFER;        // per draw, not compiled in (pipeline libraries)
         params[1].data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_FLOAT32;
-        params[1].u.specialization_constant.id = 1;
+        params[1].u.buffer = {0, B_ALPHA_REF, 0};
         vkd3d_shader_parameter_info pi{VKD3D_SHADER_STRUCTURE_TYPE_PARAMETER_INFO};
         pi.parameters = params;
-        pi.parameter_count = is_ps ? 2 : 0;
+        pi.parameter_count = is_ps ? (alpha_func == 8 ? 1 : 2) : 0;   // the reference buffer only where it is read
+        // vertex shaders: user clip planes (mask compiled in, planes from the B_CLIP buffer)
+        vkd3d_shader_parameter1 cparams[7]{};
+        if (!is_ps && clip_mask)
+        {
+            unsigned n = 0;
+            cparams[n].name = VKD3D_SHADER_PARAMETER_NAME_CLIP_PLANE_MASK;
+            cparams[n].type = VKD3D_SHADER_PARAMETER_TYPE_IMMEDIATE_CONSTANT;
+            cparams[n].data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32;
+            cparams[n++].u.immediate_constant.u.u32 = clip_mask;
+            for (unsigned i = 0; i < 6; ++i)
+            {
+                if (!(clip_mask & (1u << i))) continue;
+                cparams[n].name = (vkd3d_shader_parameter_name)(VKD3D_SHADER_PARAMETER_NAME_CLIP_PLANE_0 + i);
+                cparams[n].type = VKD3D_SHADER_PARAMETER_TYPE_BUFFER;
+                cparams[n].data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_FLOAT32_VEC4;
+                cparams[n++].u.buffer = {0, B_CLIP, i * 16};
+            }
+            pi.parameters = cparams;
+            pi.parameter_count = n;
+        }
         vkd3d_shader_interface_info ii{VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO};
         ii.bindings = binds.data();
         ii.binding_count = (unsigned)binds.size();
@@ -1179,14 +1304,34 @@ struct D3dVk
         ci.next = &ti;
         std::vector<vkd3d_shader_varying_map> vmap;
         vkd3d_shader_varying_map_info vi{VKD3D_SHADER_STRUCTURE_TYPE_VARYING_MAP_INFO};
-        if (!is_ps && ps)
+        // canon: the inputs every ps_2_x pixel shader has at fixed slots (vkd3d d3dbc: TEXCOORDn = n, COLORn = 8 + n),
+        // so this vertex shader links with any of them
+        static vkd3d_shader_signature_element canon_el[10];
+        static vkd3d_shader_signature canon_sig = [] {
+            for (unsigned i = 0; i < 10; ++i)
+            {
+                vkd3d_shader_signature_element& e = canon_el[i];
+                e.semantic_name = i < 8 ? "TEXCOORD" : "COLOR";
+                e.semantic_index = i < 8 ? i : i - 8;
+                e.sysval_semantic = VKD3D_SHADER_SV_NONE;
+                e.component_type = VKD3D_SHADER_COMPONENT_FLOAT;
+                e.register_index = i;
+                e.mask = e.used_mask = 0xf;
+            }
+            vkd3d_shader_signature g{};
+            g.elements = canon_el;
+            g.element_count = 10;
+            return g;
+        }();
+        const vkd3d_shader_signature* next_in = canon ? &canon_sig : ps ? &ps->sig.input : nullptr;
+        if (!is_ps && next_in)
         {
             // vkd3d_shader_build_varying_map writes one entry per pixel shader input (it was sized by the vertex
             // shader's outputs: a heap overrun when the pixel shader reads more, e.g. World Racing's fog input)
-            vmap.resize((sh.sig.output.element_count > ps->sig.input.element_count ? sh.sig.output.element_count
-                                                                                    : ps->sig.input.element_count) + 1);
+            vmap.resize((sh.sig.output.element_count > next_in->element_count ? sh.sig.output.element_count
+                                                                              : next_in->element_count) + 1);
             unsigned count = 0;
-            vkd3d_shader_build_varying_map(&sh.sig.output, &ps->sig.input, &count, vmap.data());
+            vkd3d_shader_build_varying_map(&sh.sig.output, next_in, &count, vmap.data());
             vi.varying_map = vmap.data();
             vi.varying_count = count;
             vi.next = &ti;
@@ -1238,7 +1383,29 @@ struct D3dVk
         }
         pass_open = false;
         bound_pipe = VK_NULL_HANDLE;
-        barrier();
+        pass_barrier();
+    }
+    // after a pass: its attachment writes before what may read or write them next (a texture fetch in any shader, the
+    // next pass's attachments, a copy). Narrower than barrier()'s all-commands wait: the GPU sat 3-4 ms a frame between
+    // passes (console log 2026-12-20, ~25 passes a frame)
+    void pass_barrier()
+    {
+        // until checked under synchronization validation: off unless D3DVK_PASS_BARRIERS=1 (D3DVK_FULL_BARRIERS forces off)
+        static const bool full = getenv("D3DVK_FULL_BARRIERS") != nullptr || getenv("D3DVK_PASS_BARRIERS") == nullptr;
+        if (full) return barrier();
+        ++st_barriers;
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
     }
     Tex* depth_for(uint32_t w, uint32_t h)
     {
@@ -1406,6 +1573,83 @@ struct D3dVk
     }
 
     // ---- pipelines ----------------------------------------------------------------------------------------------------------
+    // ---- pipeline libraries ------------------------------------------------------------------------------------------------
+    static const VkDynamicState* lib_dyn(uint32_t* n)
+    {
+        static const VkDynamicState dyn[] = {
+            VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS,
+            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+            VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+            VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+            VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+            VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
+        *n = sizeof dyn / sizeof dyn[0];
+        return dyn;
+    }
+    // one library: the pre-rasterization part (vertex shader) or the fragment-shader part; thread-safe (workers)
+    VkPipeline stage_lib(Shader& sh, VkShaderModule m)
+    {
+        if (!m) return VK_NULL_HANDLE;
+        bool ps = sh.stage != 0;
+        VkGraphicsPipelineLibraryCreateInfoEXT gl{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+        gl.flags = ps ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT : VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &gl};
+        rci.depthAttachmentFormat = rci.stencilAttachmentFormat = depth_format;
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = ps ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+        st.module = m;
+        st.pName = "main";
+        VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vps.viewportCount = vps.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo ras{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        ras.polygonMode = VK_POLYGON_MODE_FILL;
+        ras.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo mss{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        mss.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        ds.pDynamicStates = lib_dyn(&ds.dynamicStateCount);
+        VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci};
+        gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        gi.stageCount = 1;
+        gi.pStages = &st;
+        if (ps) { gi.pMultisampleState = &mss; gi.pDepthStencilState = &dss; }
+        else { gi.pViewportState = &vps; gi.pRasterizationState = &ras; }
+        gi.pDynamicState = &ds;
+        gi.layout = pipe_layout;
+        VkPipeline lib = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(dev, pcache, 1, &gi, nullptr, &lib) != VK_SUCCESS) { warn(sh.name + ": library failed"); lib = VK_NULL_HANDLE; }
+        std::lock_guard<std::mutex> l(log_mx);
+        ++st_libs;
+        return lib;
+    }
+    // the small parts (no shader code): vertex input, and fragment output (blend, formats); cached by their key
+    VkPipeline part_lib(bool vertex_input, const std::string& key, const VkPipelineVertexInputStateCreateInfo* vis,
+                        const VkPipelineInputAssemblyStateCreateInfo* ias, const VkPipelineColorBlendStateCreateInfo* cbs,
+                        const VkPipelineRenderingCreateInfo* fmts)
+    {
+        auto& cache = vertex_input ? vi_libs : fo_libs;
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+        VkGraphicsPipelineLibraryCreateInfoEXT gl{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+        gl.flags = vertex_input ? VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT : VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        VkPipelineRenderingCreateInfo rci = *fmts;
+        rci.pNext = &gl;
+        VkPipelineMultisampleStateCreateInfo mss{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        mss.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        ds.pDynamicStates = lib_dyn(&ds.dynamicStateCount);
+        VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci};
+        gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        if (vertex_input) { gi.pVertexInputState = vis; gi.pInputAssemblyState = ias; }
+        else { gi.pColorBlendState = cbs; gi.pMultisampleState = &mss; }
+        gi.pDynamicState = &ds;
+        gi.layout = pipe_layout;
+        VkPipeline lib = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(dev, pcache, 1, &gi, nullptr, &lib) != VK_SUCCESS) { warn("part library failed"); lib = VK_NULL_HANDLE; }
+        cache[key] = lib;
+        return lib;
+    }
     VkShaderModule vs_module(Shader& v, Shader& p)
     {
         uint64_t k = ((uint64_t)v.id << 32) | p.id;
@@ -1429,7 +1673,7 @@ struct D3dVk
         std::string& key = pkey;
         key.clear();
         auto put = [&](uint32_t x) { key.append((const char*)&x, 4); };
-        put(v.id); put(p.id); put(decl_key); put(topo); put(instanced);
+        put(v.id); put(p.id); put(decl_key); put(topo); put(instanced); put(rs[CLIPPLANEENABLE] & 63);
         for (const Elem& e : el) { put(streams[e.stream].stride); if (instanced) put(streams[e.stream].freq & 0x80000000u); }
         put(rs[ALPHABLENDENABLE]);
         if (rs[ALPHABLENDENABLE])
@@ -1438,7 +1682,7 @@ struct D3dVk
             if (rs[SEPARATEALPHABLENDENABLE]) { put(rs[SRCBLENDALPHA]); put(rs[DESTBLENDALPHA]); put(rs[BLENDOPALPHA]); }
         }
         put(rs[COLORWRITEENABLE] & 15); put(rs[COLORWRITEENABLE1] & 15); put(rs[COLORWRITEENABLE2] & 15); put(rs[COLORWRITEENABLE3] & 15);
-        put(alpha_test ? rs[ALPHAFUNC] : 8); put(alpha_test ? rs[ALPHAREF] & 255 : 0);
+        put(alpha_test ? rs[ALPHAFUNC] : 8);   // the reference is a buffer (B_ALPHA_REF)
         if (p.sm1) put(sm1_dims());
         put(pass_ncolor);
         for (uint32_t i = 0; i < pass_ncolor; ++i) put(pass_color[i].fmt);
@@ -1456,7 +1700,34 @@ struct D3dVk
     VkPipeline make_pipeline(Shader& v, Shader& p, const std::vector<Elem>& el, VkPrimitiveTopology topo, bool instanced,
                              bool alpha_test, const std::string& key)
     {
-        VkShaderModule vm = vs_module(v, p);
+        // pipeline libraries ready (or compiling) for both shaders: link them, no shader compile here
+        bool linked = false;
+        if (v.job.valid() && p.job.valid())
+        {
+            v.run(); p.run();        // still queued: compile it here now rather than wait behind the queue
+            v.job.wait(); p.job.wait();
+            linked = v.lib && p.lib;
+        }
+        // user clip planes (the ocean reflection): a vertex shader variant per enabled-plane mask, made at first use
+        const uint32_t cm = rs[CLIPPLANEENABLE] & 63;
+        VkPipeline vs_lib = v.lib;
+        VkShaderModule vm;
+        if (linked && cm)
+        {
+            auto& cv = v.clip_vs[cm];
+            if (!cv.first)
+            {
+                ++st_late_libs;
+                cv.first = compile(v, nullptr, 8, 0, true, cm);
+                cv.second = stage_lib(v, cv.first);
+            }
+            vm = cv.first;
+            vs_lib = cv.second;
+            linked = vs_lib != VK_NULL_HANDLE;
+            if (!linked) vm = compile(v, &p, 8, 0, false, cm);
+        }
+        else if (linked) vm = v.vs_canon;
+        else vm = cm ? compile(v, &p, 8, 0, false, cm) : vs_module(v, p);
         uint32_t af = alpha_test && rs[ALPHAFUNC] >= 1 && rs[ALPHAFUNC] <= 8 ? rs[ALPHAFUNC] : 8;
         uint32_t dims = p.sm1 ? sm1_dims() : 0;
         VkShaderModule pm;
@@ -1577,10 +1848,6 @@ struct D3dVk
         rci.pColorAttachmentFormats = cf;
         rci.depthAttachmentFormat = pass_depth ? depth_format : VK_FORMAT_UNDEFINED;
         rci.stencilAttachmentFormat = pass_depth ? depth_format : VK_FORMAT_UNDEFINED;
-        // alpha test: specialization constants 0 (D3DCMP function, 8 = always) and 1 (reference, 0..1)
-        float spec_ref = alpha_test ? (rs[ALPHAREF] & 255) / 255.0f : 0.0f;
-        VkSpecializationMapEntry sme = {1, 0, 4};
-        VkSpecializationInfo spi{1, &sme, sizeof spec_ref, &spec_ref};
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -1589,7 +1856,48 @@ struct D3dVk
         st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         st[1].module = pm;
         st[1].pName = "main";
-        st[1].pSpecializationInfo = &spi;
+        if (linked)
+        {
+            VkPipeline fs = p.lib;
+            if (af != 8)
+            {
+                auto fi = p.ps_lib_af.find(af);
+                if (fi == p.ps_lib_af.end())
+                {
+                    ++st_late_libs;     // alpha-tested variant: compiled at its first draw (one fragment shader)
+                    fi = p.ps_lib_af.emplace(af, pm ? stage_lib(p, pm) : VK_NULL_HANDLE).first;
+                }
+                fs = fi->second;
+            }
+            std::string vk_key, fo_key;
+            auto add = [](std::string& k, const void* d, size_t n) { k.append((const char*)d, n); };
+            add(vk_key, &topo, 4);
+            for (auto& b : bindings) add(vk_key, &b, sizeof b);
+            vk_key += '|';
+            for (auto& a : attrs) add(vk_key, &a, sizeof a);
+            add(fo_key, &pass_ncolor, 4);
+            for (uint32_t i = 0; i < pass_ncolor; ++i) { add(fo_key, &cf[i], 4); add(fo_key, &cba[i], sizeof cba[i]); }
+            add(fo_key, &rci.depthAttachmentFormat, 4);
+            VkPipeline vi = part_lib(true, vk_key, &vis, &ias, nullptr, &rci);
+            VkPipeline fo = part_lib(false, fo_key, nullptr, nullptr, &cbs, &rci);
+            if (vi && fo && fs)
+            {
+                VkPipeline libs[4] = {vi, vs_lib, fs, fo};
+                VkPipelineLibraryCreateInfoKHR li{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, &rci, 4, libs};
+                VkGraphicsPipelineCreateInfo gl{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &li};
+                gl.layout = pipe_layout;
+                VkPipeline pipe = VK_NULL_HANDLE;
+                if (vkCreateGraphicsPipelines(dev, pcache, 1, &gl, nullptr, &pipe) == VK_SUCCESS)
+                {
+                    ++st_links;
+                    pipelines[key] = pipe;
+                    return pipe;
+                }
+                warn(v.name + " + " + p.name + ": link failed");
+            }
+            vm = cm ? compile(v, &p, 8, 0, false, cm) : vs_module(v, p);      // fall back to a whole pipeline
+            st[0].module = vm;
+        }
         VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         gi.pNext = &rci;
         gi.stageCount = 2;
@@ -1804,6 +2112,32 @@ struct D3dVk
             psc_off = arena_put(psc, psc_up_bytes, 256);
             psc_up_ver = psc_ver;
             st_const_bytes += psc_up_bytes;
+        }
+        if ((rs[CLIPPLANEENABLE] & 63) && (clip_up_ver != clip_ver || !push_known[B_CLIP]))
+        {
+            VkDescriptorBufferInfo cbi{arena_buf, arena_put(clip, sizeof clip, 256), sizeof clip};
+            VkWriteDescriptorSet cw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, B_CLIP, 0, 1,
+                                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &cbi, nullptr};
+            push_descriptors(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &cw);
+            push_known[B_CLIP] = true;
+            pushed_ubo[B_CLIP] = {cbi.buffer, cbi.offset, cbi.range};
+            clip_up_ver = clip_ver;
+        }
+        if (alpha_test)
+        {
+            float ref = (rs[ALPHAREF] & 255) / 255.0f;
+            if (ref != alpha_ref_up || !push_known[B_ALPHA_REF])
+            {
+                float v4[4] = {ref, 0, 0, 0};
+                alpha_ref_off = arena_put(v4, 16, 256);
+                alpha_ref_up = ref;
+                VkDescriptorBufferInfo ab{arena_buf, alpha_ref_off, 16};
+                VkWriteDescriptorSet aw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, B_ALPHA_REF, 0, 1,
+                                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &ab, nullptr};
+                push_descriptors(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &aw);
+                push_known[B_ALPHA_REF] = true;
+                pushed_ubo[B_ALPHA_REF] = {arena_buf, alpha_ref_off, 16};
+            }
         }
         // (arena_put may have submitted and reopened the pass; the pipeline stays valid)
         VkDescriptorBufferInfo bi[6] = {{arena_buf, vsc_off, vsc_up_bytes}, {arena_buf, psc_off, psc_up_bytes}, {zero_buf, 0, 256},
@@ -2128,6 +2462,7 @@ struct D3dVk
         vkGetPhysicalDeviceProperties(c.phys, &props);
         vkGetPhysicalDeviceMemoryProperties(c.phys, &memprops);
         push_descriptors = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
+        if (cfg.gpl) start_pool(3);     // pipeline-library compiles (Switch: the cores the game's main and renderer threads leave)
         if (!push_descriptors) push_descriptors = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSet");
         if (!push_descriptors) { cfg.log("[vk] no push descriptors\n"); return false; }
         VkPhysicalDeviceFeatures f;
@@ -2202,6 +2537,8 @@ struct D3dVk
         uint32_t n = 0;
         for (uint32_t b = 0; b < 6; ++b)
             lb[n++] = {b, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, (b & 1) ? (VkShaderStageFlags)VK_SHADER_STAGE_FRAGMENT_BIT : (VkShaderStageFlags)VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+        lb[n++] = {B_ALPHA_REF, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        lb[n++] = {B_CLIP, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
         for (uint32_t b = 0; b < 16; ++b) lb[n++] = {B_PS_TEX + b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         for (uint32_t b = 0; b < 4; ++b) lb[n++] = {B_VS_TEX + b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2373,6 +2710,7 @@ struct D3dVk
         case OP_COLOR_FILL: if (need(8)) color_fill(w); break;
         case OP_PRESENT: present(need(1) ? w[0] : 0); ++dbg_presents; break;
         case OP_RESIZE: if (need(2)) { end_pass(); resize(w[0], w[1]); } break;
+        case OP_CLIP_PLANE: if (need(5) && w[0] < 6 && memcmp(clip[w[0]], w + 1, 16)) { memcpy(clip[w[0]], w + 1, 16); ++clip_ver; } break;
         case OP_TEX_STAGE_STATE: case OP_SET_TRANSFORM: break;
         default: warn("unknown op " + std::to_string(op)); break;
         }
@@ -2388,6 +2726,7 @@ D3dVk* d3dvk_create(const D3dVkConfig& cfg)
 void d3dvk_destroy(D3dVk* r)
 {
     if (!r) return;
+    r->stop_pool();
     vkDeviceWaitIdle(r->dev);
     delete r;     // the device goes with the host; its objects go with it
 }
@@ -2423,7 +2762,8 @@ void d3dvk_stats(D3dVk* r, char* out, size_t n)
              "%llu submits, %llu GPU waits (%.0f ms), %llu buffer renames (%llu KB), %llu in-frame buffer copies, %llu no-overwrite writes, %llu discards; "
              "most draws in a frame %llu, %llu passes, %llu pipeline lookups, %llu pipeline binds, %llu pushes (%llu descriptors), "
              "constants %llu KB, queue submit %.0f ms, GPU busy %.0f ms (%llu submits); outside passes: %llu barriers, "
-             "%llu texture uploads (%llu KB), %llu image clears, %llu image copies/blits",
+             "%llu texture uploads (%llu KB), %llu image clears, %llu image copies/blits; %llu targets with own memory (live); "
+             "pipeline libraries: %s, %llu compiled, %llu at a draw, %llu links",
              (unsigned long long)r->frames, (unsigned long long)r->draws, (unsigned long long)r->skipped_noshader,
              (unsigned long long)r->skipped_shader, (unsigned long long)r->skipped_pipe, (unsigned long long)r->skipped_other,
              r->shaders.size(), r->pipelines.size(), r->tex.size(), r->bufs.size(), (unsigned long long)r->st_pipelines,
@@ -2434,7 +2774,8 @@ void d3dvk_stats(D3dVk* r, char* out, size_t n)
              (unsigned long long)r->st_pushes, (unsigned long long)r->st_pushed, (unsigned long long)(r->st_const_bytes >> 10),
              r->st_submit_ms, r->st_gpu_ms, (unsigned long long)r->st_gpu_n, (unsigned long long)r->st_barriers,
              (unsigned long long)r->st_uploads, (unsigned long long)r->st_upload_kb, (unsigned long long)r->st_img_clears,
-             (unsigned long long)r->st_blits);
+             (unsigned long long)r->st_blits, (unsigned long long)r->st_dedicated, r->cfg.gpl ? "on" : "off",
+             (unsigned long long)r->st_libs, (unsigned long long)r->st_late_libs, (unsigned long long)r->st_links);
     r->st_barriers = r->st_uploads = r->st_upload_kb = r->st_img_clears = r->st_blits = 0;
     r->st_max_draws = r->st_passes = r->st_pipe_lookups = r->st_pipe_binds = r->st_pushes = r->st_pushed = r->st_const_bytes = 0;
     r->st_submit_ms = r->st_gpu_ms = 0;

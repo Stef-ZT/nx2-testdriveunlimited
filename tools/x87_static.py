@@ -178,9 +178,11 @@ def _analyze(body, deltas, need_x87, fixed):
 
     def probe_result(k, rel):
         """values a call at line k left, from the code after it (nothing live across the call): 1 if it reads below
-        `rel` (the result), 0 if it uses the stack otherwise or reaches a branch or another call first (the compiler
-        pops an unused float result at once), 'pass' if it reaches the function's return without touching the stack
-        (a float result would be passed on: only the callee can tell)"""
+        `rel` (the result), 0 if it uses the stack otherwise, 'none' if it reaches a branch or another call first
+        (no evidence: the caller takes the callee's own return depth, else 0 since the compiler pops an unused float
+        result at once; a float result can also feed the next call, e.g. dot product -> _CIsqrt at 0x8d82ac), 'pass'
+        if it reaches the function's return without touching the stack (a float result would be passed on: only the
+        callee can tell)"""
         r = rel
         j = k + 1
         visited = set()
@@ -215,15 +217,15 @@ def _analyze(body, deltas, need_x87, fixed):
             if st.startswith('goto '):
                 g = GOTO_RE.search(l)
                 if not g or g.group(1) not in labels:
-                    return 0
+                    return 'none'
                 j = labels[g.group(1)]
                 continue
             if cm and not st.startswith('if') and cm.group(1) in ('RETURN', 'RJMP', 'TAILCALL'):
                 return 'pass'
             if cm or GOTO_RE.search(l) or st.startswith('switch'):
-                return 0
+                return 'none'
             j += 1
-        return 0
+        return 'none'
 
     rw = Rewriter()
     while work:
@@ -277,7 +279,9 @@ def _analyze(body, deltas, need_x87, fixed):
                     tm = RCALL_TARGET.search(l)
                     callee = deltas.get(tm.group(1)) if tm else None
                     res = probe_result(k, rel_after) if rel_after == 0 else 'pass'
-                    if res == 'pass':
+                    if res == 'none':
+                        res = 0 if callee is None else callee
+                    elif res == 'pass':
                         res = callee
                     if res is None:
                         if rel_after:

@@ -35,7 +35,22 @@ const uint32_t D3DERR_NOTAVAILABLE = 0x8876086Au, D3DERR_INVALIDCALL = 0x8876086
 
 // ---- command ring --------------------------------------------------------------------------------------------------
 D3dRing g_ring;
-std::mutex g_ring_mx;
+// the ring's writers: almost always the game thread alone (~25,000 commands a frame in the open world), now and then a
+// loading thread. A spinlock costs one atomic exchange; std::mutex cost a call into libnx's mutex each time.
+struct RingLock
+{
+    std::atomic<bool> busy{false};
+    void lock()
+    {
+        for (int i = 0; busy.exchange(true, std::memory_order_acquire); ++i)
+            if (i > 1000) std::this_thread::yield();
+#if defined(__aarch64__)
+            else __asm__ volatile("yield");
+#endif
+    }
+    void unlock() { busy.store(false, std::memory_order_release); }
+};
+RingLock g_ring_mx;
 
 void ring_wait_space(uint32_t need)
 {
@@ -55,7 +70,7 @@ void emit(uint32_t op, std::initializer_list<uint32_t> words, const void* data =
     if (!g_ring.enabled) return;
     uint32_t payload = (uint32_t)words.size() * 4 + ((len + 3) & ~3u);
     uint32_t total = 8 + payload;
-    std::lock_guard<std::mutex> lk(g_ring_mx);
+    std::lock_guard<RingLock> lk(g_ring_mx);
     if (total + 64 > g_ring.size) return;                  // too big for the ring: dropped (logged by the renderer as a gap)
     ring_wait_space(total + 8);
     uint32_t w = g_ring.write;
@@ -912,7 +927,12 @@ void dv_GetLight(FnvCpu& s)
 }
 void dv_LightEnable(FnvCpu& s) { D(s)->light_enable[A(1)] = A(2); RET(0, 3); }
 void dv_GetLightEnable(FnvCpu& s) { M32(A(2)) = D(s)->light_enable[A(1)]; RET(0, 3); }
-void dv_SetClipPlane(FnvCpu& s) { if (A(1) < 6) memcpy(D(s)->clip[A(1)], gbuf(A(2)), 16); RET(0, 3); }
+void dv_SetClipPlane(FnvCpu& s)
+{
+    // the ocean's reflection pass clips at the water line: without the plane, terrain under the water was mirrored onto it
+    if (A(1) < 6) { memcpy(D(s)->clip[A(1)], gbuf(A(2)), 16); emit(OP_CLIP_PLANE, {A(1)}, D(s)->clip[A(1)], 16); }
+    RET(0, 3);
+}
 void dv_GetClipPlane(FnvCpu& s) { if (A(1) < 6) memcpy(gbuf(A(2)), D(s)->clip[A(1)], 16); RET(0, 3); }
 void dv_SetRenderState(FnvCpu& s)
 {
